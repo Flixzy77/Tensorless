@@ -86,6 +86,7 @@ private:
     ID3D12Resource* wbuf_ = nullptr;
     std::vector<uint8_t> wcpu_;
     bool cbOverflow_ = false;
+    int lastDirect_ = -1;   // last output path logged (direct write / copy)
     ID3D12Resource* markRb_ = nullptr;   // frame marks written by the GPU (ring_free / mark)
     uint32_t* markMap_ = nullptr;
     bool markBroken_ = false;

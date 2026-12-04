@@ -26,6 +26,7 @@ struct UiState
     int textLevel = 1;         // panel text brightness step (old compute panel)
     int perf = 1;              // performance overlay: 0 off, 1 compact, 2 detailed
     int mvUnits = 0;           // motion vectors: 0 auto, 1 normalized (x size), 2 normalized (x size/2), 3 pixels
+    bool directOut = true;     // the network writes the game's output texture itself (no copy pass) when possible
     bool ownKernels = true;    // Tensorless' own kernels where there are some (encoder conv3x3), else the translated ones
     float uiScale = 1.0f;
 };

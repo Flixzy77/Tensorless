@@ -408,6 +408,7 @@ void menu_window()
             }
             ImGui::Separator();
             changed |= ImGui::Checkbox("Własne kernele enkodera (szybsze)", &g_ui.ownKernels);
+            changed |= ImGui::Checkbox("Wynik prosto do gry, bez kopii (szybsze)", &g_ui.directOut);
             ImGui::TextColored(dim, "Wyłącz, jeśli obraz się psuje: wraca stara wersja tych warstw.");
             ImGui::EndTabItem();
         }

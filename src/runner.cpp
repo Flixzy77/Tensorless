@@ -545,9 +545,25 @@ bool Runner::evaluate(const Inputs& in, const UiState& ui, const Panel& panel)
         slot_ += 2;
     }
 
+    // the output kernel writes straight into the game's output texture when it can (same size, UAV, a float format a
+    // typed UAV can store): no copy pass afterwards
+    const D3D12_RESOURCE_DESC od = out->GetDesc();
+    const bool fmtOk = od.Format == DXGI_FORMAT_R16G16B16A16_FLOAT || od.Format == DXGI_FORMAT_R11G11B10_FLOAT ||
+                       od.Format == DXGI_FORMAT_R32G32B32A32_FLOAT || od.Format == DXGI_FORMAT_R10G10B10A2_UNORM ||
+                       od.Format == DXGI_FORMAT_R8G8B8A8_UNORM;
+    const bool direct = ui.directOut && fmtOk && (od.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
+                        od.Width == outW && od.Height == outH && od.DepthOrArraySize == 1 && od.MipLevels == 1;
+    if (direct != lastDirect_)
+    {
+        log("output: %s (game output %llux%u format %d)", direct ? "written directly by the network" : "copied",
+            (unsigned long long)od.Width, od.Height, (int)od.Format);
+        lastDirect_ = direct;
+    }
     auto image = [&](int role) -> std::pair<ID3D12Resource*, DXGI_FORMAT> {
         if (role == iGameColor)
             return {color, colorFmt};
+        if (role == iOutput && direct)
+            return {out, od.Format};
         if (role == iMvRead || role == iMvWrite)
             role = (role == iMvRead) != mvSwap_ ? iMvRead : iMvWrite;
         return {imgs_[role].res, imgs_[role].fmt};
@@ -679,8 +695,8 @@ bool Runner::evaluate(const Inputs& in, const UiState& ui, const Panel& panel)
         uavBarrier(cl);
     }
 
-    // 3. network output -> the game's output texture, plus the panel
-    blit(in, ui, panel, true);
+    // 3. network output -> the game's output texture (unless written there directly), plus the panel
+    blit(in, ui, panel, !direct);
     cl->EndQuery(qheap_, D3D12_QUERY_TYPE_TIMESTAMP, r * 2 + 1);
     cl->ResolveQueryData(qheap_, D3D12_QUERY_TYPE_TIMESTAMP, r * 2, 2, qrb_, (UINT64)r * 16);
 

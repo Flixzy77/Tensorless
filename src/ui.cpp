@@ -33,6 +33,7 @@ void load_settings()
     g_ui.perf = std::clamp(get(L"Perf", 1), 0, 2);
     g_ui.mvUnits = std::clamp(get(L"MotionUnits", 0), 0, 3);
     g_ui.ownKernels = get(L"OwnKernels", 1) != 0;
+    g_ui.directOut = get(L"DirectOutput", 1) != 0;
     if (get(L"OpenMenuAtStart", 0))   // tests
         g_ui.menu = true;
     g_ui.uiScale = std::clamp(get(L"UiScalePercent", 100), 75, 200) / 100.0f;
@@ -53,6 +54,7 @@ void save_settings()
     put(L"Perf", g_ui.perf);
     put(L"MotionUnits", g_ui.mvUnits);
     put(L"OwnKernels", g_ui.ownKernels);
+    put(L"DirectOutput", g_ui.directOut);
     put(L"UiScalePercent", (int)(g_ui.uiScale * 100 + 0.5f));
 }
 
