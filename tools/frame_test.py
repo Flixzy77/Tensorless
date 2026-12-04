@@ -42,6 +42,7 @@ KMAP = {   # kernel name: (kernel directory, config name, cso)
     N + "bilinear_upsample_conv_1x1_conv_1x1_aniso_gaussian_dfn_3x3_256_032_032_048_032_e5m3_fp16_kernel":
         ("k5n", "k5n", "px_k5n"),
     "cuda_engine_input_kernel_rel_hdr_mvdiff_mvhi": ("k8_hdr_mvdiff_mvhi", "k8_hdr_mvdiff_mvhi", "px_k8_hdr_mvdiff_mvhi"),
+    "cuda_engine_input_kernel_rel_hdr_mvdiff_mvlo": ("k8_hdr_mvdiff_mvlo", "k8_hdr_mvdiff_mvlo", "px_k8_hdr_mvdiff_mvlo"),
 }
 for _k in ("luma_convert", "reduce_sum", "auto_exposure_copy", "copy_exposure", "clear_buffer"):
     KMAP["cuda_%s_kernel" % _k] = (_k, _k, "px_" + _k)
@@ -69,6 +70,9 @@ def spec(name, occ, P):
     s["args"] = bytearray(s["args"])
     s["name"], s["occ"] = name, occ
     return s
+
+
+MVLO = False   # --mvlo: render-resolution motion vectors (NVIDIA's mvlo input kernel) instead of display-size ones
 
 
 def plan(P, n, out_kernel):
@@ -100,7 +104,7 @@ def plan(P, n, out_kernel):
         L.append(s)
     if n == 0:
         L.append(spec("cuda_clear_buffer_kernel", 0, P))
-    s = spec("cuda_engine_input_kernel_rel_hdr_mvdiff_mvhi", 0, P)
+    s = spec("cuda_engine_input_kernel_rel_hdr_mvdiff_mv%s" % ("lo" if MVLO else "hi"), 0, P)
     for off, v in ((108, 1), (184, 1), (336, 0), (340, 0)):
         struct.pack_into("<I", s["args"], off, v)
     L.append(s)
@@ -413,6 +417,7 @@ def main():
     ap.add_argument("--render", default="1129x635")
     ap.add_argument("--allow-obs", action="store_true")
     ap.add_argument("--tag", default="")
+    ap.add_argument("--mvlo", action="store_true", help="render-resolution motion vectors (mvlo input kernel)")
     ap.add_argument("--world", type=Path, help="raw rgb24 picture larger than 1920x1080: the camera pans over it")
     ap.add_argument("--world-size", default="2560x1440")
     ap.add_argument("--dx", type=int, default=7)
@@ -424,6 +429,8 @@ def main():
     ap.add_argument("--i8", action="store_true", help="int8 e2-e4 (conv3x3.hlsl -D I8, scales build/gen/i8_calib.json)")
     ap.add_argument("--own", action="store_true", help="own conv3x3 kernels for e2-e4 (src/shaders/conv3x3.hlsl)")
     a = ap.parse_args()
+    global MVLO
+    MVLO = a.mvlo
     if a.own:
         import gen_dll_tables
         OWN.update({e: (c, cot) for e, (c, _, cot) in gen_dll_tables.OWN.items()})
@@ -504,6 +511,9 @@ def main():
         k = {"none": 0.0, "out": 1.0, "render": 1.0 / sx}[a.mv] * a.mv_sign * (n > 0)
         mv = np.empty((1080, 1920, 2), np.float16)
         mv[..., 0], mv[..., 1] = k * a.dx, k * a.dy * (sx / sy if a.mv == "render" else 1.0)
+        if MVLO:   # render-size motion vectors in render pixels in the top-left of the texture
+            mv[:] = 0
+            mv[:P.Hr, :P.Wr, 0], mv[:P.Hr, :P.Wr, 1] = k * a.dx / sx, k * a.dy / sy
 
         def ups(f, keep, rgba=rgba, n=n, mv=mv):
             f.upload_tex(f.names.index("GAME_COLOR"), rgba.tobytes(), keep)
