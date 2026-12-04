@@ -1,0 +1,10 @@
+# Local output built from NVIDIA's DLL: never commit
+build/
+*.ptx
+*.cso
+*.pak
+*.bin
+*.dll
+*.exe
+__pycache__/
+deps/

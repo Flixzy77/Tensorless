@@ -1,0 +1,47 @@
+Tensorless - testowy build (DLSS Model E na GTX 16)
+====================================================
+
+To jest build tylko do testow na Twoim komputerze. Foldery Tensorless\ zawieraja warstwy
+i wagi sieci wyciagniete z Twojej kopii gry - nie udostepniaj ich nikomu.
+
+Sa dwie wersje. Instaluj JEDNA naraz (najpierw odinstaluj druga).
+
+  DLSS-slot  (zalecana, jak HelixSR)
+     W ustawieniach gry pojawia sie "DLSS Super Resolution" i to wlaczasz.
+     Tensorless wchodzi jako systemowa biblioteka, ktora gra laduje przy starcie
+     (automatycznie pierwsza wolna z: winhttp.dll, version.dll, winmm.dll, dxgi.dll),
+     i przekazuje wszystko do prawdziwej. Nie potrzebuje CET ani innych loaderow.
+     Nazwy zajete przez inne mody (RED4ext = winmm.dll, CET = version.dll) sa pomijane.
+     Wlasna nazwa:  install.ps1 -Name version.dll
+
+  FSR-slot   (zapasowa)
+     W grze wybierasz AMD FSR, a w srodku liczy Tensorless.
+     Podmienia amd_fidelityfx_upscaler_dx12.dll (oryginal zostaje jako .original.dll).
+
+PRZED TESTEM
+- Zamknij gre. HelixSR wylaczony (HelixSR Desktop -> odinstaluj z gry), zeby sie nie gryzly.
+
+INSTALACJA (w folderze wybranej wersji)
+  prawy klik na install.ps1 -> "Uruchom za pomoca programu PowerShell"
+  albo:  powershell -ExecutionPolicy Bypass -File install.ps1
+  Instalator usuwa starsze wersje Tensorless. Jesli napisze, ze trzeba odswiezyc RED4ext:
+  Vortex -> Deploy (albo "Wdroz mody").
+
+W GRZE
+- DLSS-slot: Ustawienia -> Grafika -> DLSS Super Resolution, np. Jakosc / Zrownowazony.
+  FSR-slot:  Ustawienia -> Grafika -> AMD FSR (Super Resolution).
+- Generowanie klatek na razie WYLACZONE.
+- PIERWSZE wlaczenie moze zawiesic obraz na 30-60 s (sterownik kompiluje shadery raz).
+- Insert otwiera menu (myszka dziala, gra w tym czasie nie reaguje), Esc zamyka.
+  Zakladki: Upscaler (jitter, wektory ruchu, warstwa wyjsciowa), Wydajnosc (nakladka FPS:
+  wylaczona / kompaktowa / szczegolowa z wykresem czasu klatki, 1% i 0.1% low, kosztem
+  Tensorless w ms i VRAM), Wyglad (skala menu), Info.
+- Ustawienia: Tensorless.ini w folderze gry (bin\x64).
+
+CZEGO SIE SPODZIEWAC
+- Siec zabiera ok. 6.5-7 ms na klatke przy 1080p (FSR ok. 1 ms), wiec FPS bedzie nizszy niz z FSR.
+- Jesli DLSS sie nie pojawi albo cos nie dziala: wyslij Tensorless.log (folder gry bin\x64).
+
+ODINSTALOWANIE
+- uninstall.ps1 z folderu tej wersji (usuwa tylko pliki Tensorless).
+- Awaryjnie: Steam -> Cyberpunk 2077 -> Wlasciwosci -> Zainstalowane pliki -> Sprawdz spojnosc plikow.
