@@ -34,12 +34,19 @@ std::vector<uint8_t> read_file(const std::wstring& p)
     return v;
 }
 
-const gen::Kernel* find_kernel(const char* name)
+// own: prefer Tensorless' own kernel for this layer when there is one (src/shaders/conv3x3.hlsl)
+const gen::Kernel* find_kernel(const char* name, bool own = false)
 {
+    const gen::Kernel* base = nullptr;
     for (const gen::Kernel& k : gen::kKernels)
         if (!strcmp(k.name, name))
-            return &k;
-    return nullptr;
+        {
+            if (k.own && own)
+                return &k;
+            if (!k.own && !base)
+                base = &k;
+        }
+    return base;
 }
 
 DXGI_FORMAT srv_format(DXGI_FORMAT f)
@@ -248,7 +255,7 @@ bool Runner::init(ID3D12Device* dev, bool hdr, bool depthInverted, uint32_t maxR
         Pso ps;
         if (!pipeline(c.data(), c.size(), ps))
             return fail((std::string("pipeline ") + k.cso).c_str());
-        psos_[k.name] = ps;
+        psos_[k.cso] = ps;
     }
     if (!pipeline(kPrepCso, sizeof kPrepCso, prep_) || !pipeline(kBlitCso, sizeof kBlitCso, blit_))
         return fail("helper pipelines");
@@ -481,8 +488,15 @@ bool Runner::evaluate(const Inputs& in, const UiState& ui, const Panel& panel)
     // 2. the network
     for (const bcm::Launch& l : L)
     {
-        const gen::Kernel* k = find_kernel(l.name);
-        const Pso& ps = psos_[k->name];
+        const gen::Kernel* k = find_kernel(l.name, ui.ownKernels);
+        const Pso& ps = psos_[k->cso];
+        uint32_t grid3[3] = {l.grid[0], l.grid[1], l.grid[2]};
+        if (k->own == 1 && l.args.size() >= 112)
+        {   // conv3x3 tile kernel: 16 x 8 pixels x cot output channels per group; words 20/21 = H/W, 27 = Cout
+            uint32_t w[28];
+            memcpy(w, l.args.data(), sizeof w);
+            grid3[0] = (w[21] + 15) / 16, grid3[1] = (w[20] + 7) / 8, grid3[2] = w[27] / k->cot;
+        }
         auto bind_at = [&](uint16_t off) -> const bcm::LaunchBinding* {
             for (const bcm::LaunchBinding& b : l.bindings)
                 if (b.argOffset == off)
@@ -522,7 +536,7 @@ bool Runner::evaluate(const Inputs& in, const UiState& ui, const Panel& panel)
                 memcpy(a.data() + k->buf[j].param, &v, 8);
             }
         a.resize((a.size() + 15) / 16 * 16, 0);
-        const uint32_t grid[4] = {l.grid[0], l.grid[1], l.grid[2], 0}, one[4] = {1, 0, 0, 0};
+        const uint32_t grid[4] = {grid3[0], grid3[1], grid3[2], 0}, one[4] = {1, 0, 0, 0};
         a.insert(a.end(), (const uint8_t*)grid, (const uint8_t*)grid + 16);
         if (k->split)
             a.insert(a.end(), (const uint8_t*)one, (const uint8_t*)one + 16);
@@ -577,7 +591,7 @@ bool Runner::evaluate(const Inputs& in, const UiState& ui, const Panel& panel)
             cl->SetComputeRootDescriptorTable(ri++, gpuDesc(s0));
         if (k->nuav || k->split)
             cl->SetComputeRootDescriptorTable(ri, gpuDesc(u0));
-        cl->Dispatch(l.grid[0], l.grid[1], l.grid[2]);
+        cl->Dispatch(grid3[0], grid3[1], grid3[2]);
         uavBarrier(cl);
     }
 

@@ -389,6 +389,9 @@ void menu_window()
                 std::fill(std::begin(g_st.net), std::end(g_st.net), 0.0f);
                 g_st.count = g_st.pos = 0;
             }
+            ImGui::Separator();
+            changed |= ImGui::Checkbox("Własne kernele enkodera (szybsze)", &g_ui.ownKernels);
+            ImGui::TextColored(dim, "Wyłącz, jeśli obraz się psuje: wraca stara wersja tych warstw.");
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("Wygląd"))

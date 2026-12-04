@@ -6,8 +6,8 @@ works on a card that normally cannot use it. Frame generation is planned.
 
 > Status: **test build.** Runs in the game. Speed and image quality are being worked on, see the pull requests.
 
-*Po polsku: mod do Cyberpunka 2077 na kartach GTX 16 (bez rdzeni tensorowych). Uruchamia sieÄ‡ DLSS Model E
-na zwykĹ‚ych shaderach, dziÄ™ki czemu w ustawieniach gry da siÄ™ wybraÄ‡ DLSS. Instrukcja dla gracza:
+*Po polsku: mod do Cyberpunka 2077 na kartach GTX 16 (bez rdzeni tensorowych). Uruchamia sieć DLSS Model E
+na zwykłych shaderach, dzięki czemu w ustawieniach gry da się wybrać DLSS. Instrukcja dla gracza:
 `dist_files/CZYTAJ.txt`.*
 
 ## How it works
@@ -17,7 +17,8 @@ na zwykĹ‚ych shaderach, dziÄ™ki czemu w ustawieniach gry da siÄ™ wybra�
   export and patches the game's imports of NVIDIA Streamline (`sl.interposer.dll`): DLSS is reported as supported,
   and `slEvaluateFeature(DLSS)` runs the network on the game's colour, depth and motion vectors.
 - **Network:** the plan (layers, buffers, arguments) comes from the HelixSR 1.8.1 sources (Apache 2.0, in
-  `third_party/`). The layers are NVIDIA's kernels translated from PTX to HLSL on the user's PC.
+  `third_party/`). Most layers are NVIDIA's kernels translated from PTX to HLSL on the user's PC. The encoder
+  layers have **own kernels** (`src/shaders/`) written from the layer's measured behaviour.
 - **Menu:** Dear ImGui drawn at Present, `Insert` key: upscaler options, motion vector units, FPS / frame time
   graphs.
 - **FSR slot:** an alternative build that replaces the game's `amd_fidelityfx_upscaler_dx12.dll`.
@@ -32,9 +33,9 @@ and stay in `build/`, which is never committed (see `.gitignore` and `THIRD_PART
 | Path | What |
 |---|---|
 | `src/` | DLL: `sl_main.cpp` (DLSS slot), `main.cpp` (FSR slot), `runner.cpp` (runs the network), `overlay.cpp` (menu) |
-| `src/shaders/` | input preparation and output shaders |
+| `src/shaders/` | input preparation, own network kernels |
 | `src/test/` | host programs that load the DLL outside the game |
-| `tools/` | build scripts (`build_dll.py`), kernel tests (`test_kernels.py`, `frame_test.py`) |
+| `tools/` | build scripts (`build_dll.py`), kernel tests (`test_kernels.py`, `frame_test.py`, `my_conv_test.py`) |
 | `dist_files/` | installer scripts and the player's readme (Polish) |
 | `third_party/` | HelixSR 1.8.1 setup sources (Apache 2.0) |
 

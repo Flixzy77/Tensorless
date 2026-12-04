@@ -44,6 +44,7 @@ KMAP = {   # kernel name: (kernel directory, config name, cso)
 }
 for _k in ("luma_convert", "reduce_sum", "auto_exposure_copy", "copy_exposure", "clear_buffer"):
     KMAP["cuda_%s_kernel" % _k] = (_k, _k, "px_" + _k)
+OWN = {}   # --own: Tensorless' own conv3x3 kernels (entry -> (cso, output channels per group)), from gen_dll_tables.OWN
 FMT = {"DXGI_FORMAT_R16G16B16A16_FLOAT": (10, 8), "DXGI_FORMAT_R16G16_FLOAT": (34, 4),
        "DXGI_FORMAT_R32_FLOAT": (41, 4), "DXGI_FORMAT_R16_FLOAT": (54, 2)}
 SRV_STATE, UAV_STATE, COPY_DST, COPY_SRC = 0x40, 0x8, 0x400, 0x800
@@ -187,6 +188,12 @@ class Frame:
         call(self.dev.list, 16, d, 0, 0, 0, s, None, types=(VP, U32, U32, U32, VP, VP), res=None)
 
     def kernel(self, name):
+        if name not in self.cfg and name in OWN:
+            cso, cot = OWN[name]
+            b = [{"kind": "buf", "slot": i, "param": p} for i, p in enumerate((0, 8, 56, 40, 24))]
+            self.cfg[name] = {"buffers": {str(e["param"]): {"slot": e["slot"]} for e in b}, "srv": b[:3], "uav": b[3:],
+                              "param_bytes": 392, "split": False, "own": cot}
+            self.pso[name] = self.dev.pipeline((CSO / (cso + ".cso")).read_bytes())
         if name not in self.cfg:
             import json
             kd, cn, cso = KMAP[name]
@@ -241,7 +248,11 @@ class Frame:
                 off = b["woff"] if b["kind"] == "Weight" else b["offset"]
                 struct.pack_into("<Q", args, int(param), ((info["slot"] + 1) << 40) | off)
             args += bytes(-len(args) % 16)
-            cb = bytes(args) + struct.pack("<4I", *s["grid"], 0)
+            grid = s["grid"]
+            if cfg.get("own"):   # own conv3x3 kernel: 16 x 8 pixel tiles, words 20/21 = H/W, 27 = Cout
+                w = struct.unpack_from("<28I", s["args"], 0)
+                grid = ((w[21] + 15) // 16, (w[20] + 7) // 8, w[27] // cfg["own"])
+            cb = bytes(args) + struct.pack("<4I", *grid, 0)
             if cfg["split"]:
                 cb += struct.pack("<4I", 1, 0, 0, 0)
             cbs[cbo:cbo + len(cb)] = cb
@@ -294,7 +305,7 @@ class Frame:
                 ri += 1
             if cfg["uav"]:
                 call(L, 31, ri, self.gpu.value + self.inc * uav0, types=(U32, U64), res=None)
-            call(L, 14, *s["grid"], types=(U32, U32, U32), res=None)
+            call(L, 14, *grid, types=(U32, U32, U32), res=None)
             x = C.create_string_buffer(struct.pack("<IIQQQ", 2, 0, 0, 0, 0), 32)
             call(L, 26, 1, x, types=(U32, VP), res=None)
             call(L, 53, self.qh, 2, qi + 1, types=(VP, U32, U32), res=None)
@@ -378,7 +389,11 @@ def main():
     ap.add_argument("--mv-sign", type=float, default=1.0)
     ap.add_argument("--bench", type=int, default=0, help="then run one frame N times back to back and print timings")
     ap.add_argument("--enc", default="", help="encoder variants, e.g. e1=fam,e3=fam (default pk)")
+    ap.add_argument("--own", action="store_true", help="own conv3x3 kernels for e2-e4 (src/shaders/conv3x3.hlsl)")
     a = ap.parse_args()
+    if a.own:
+        import gen_dll_tables
+        OWN.update({e: (c, cot) for e, (c, _, cot) in gen_dll_tables.OWN.items()})
     for item in filter(None, a.enc.split(",")):
         e, v = item.split("=")
         for k, (kd, cn, cso) in list(KMAP.items()):
