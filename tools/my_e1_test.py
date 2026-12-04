@@ -89,7 +89,12 @@ def main():
         off = bind[arg]["woff"] if bind[arg]["kind"] == "Weight" else bind[arg]["offset"]
         struct.pack_into("<Q", args, arg, ((slot + 1) << 40) | off)
     grid = (W // 16, H // 8, 1)
-    cb = bytes(args) + bytes(-len(args) % 16) + struct.pack("<4I", *grid, 0)
+    cb = bytes(args) + bytes(400 - len(args)) + struct.pack("<4I", *grid, 0)   # PXP[25] then PXGRID
+    if any(d.split("=")[0] == "WCB" for d in a.D):   # weights appended to the argument block
+        def wbytes(arg, n):
+            o = bind[arg]["woff"]
+            return bytes(blob[o:o + n]) + bytes(-n % 16)
+        cb += wbytes(8, 9216) + wbytes(40, 4096) + wbytes(88, 64) + wbytes(176, 128)
     srv = [mems[0].tobytes(), blob]
     r4 = bind[160]["offset"] + len(mems[160])
     sizes = [len(mems[80]), r4]
