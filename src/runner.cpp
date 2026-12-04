@@ -206,6 +206,7 @@ bool Runner::init(ID3D12Device* dev, bool hdr, bool depthInverted, uint32_t maxR
     if (!bcm::build_weight_blob(bcm::NetNCHW8, canon.data(), canon.size(), blob))
         return fail("weight blob");
     wsize_ = blob.size();
+    wcpu_ = blob;
     wbuf_ = buffer(wsize_, D3D12_HEAP_TYPE_DEFAULT, false, D3D12_RESOURCE_STATE_COPY_DEST);
     ID3D12Resource* up = buffer(wsize_, D3D12_HEAP_TYPE_UPLOAD, false, D3D12_RESOURCE_STATE_GENERIC_READ);
     if (!wbuf_ || !up)
@@ -497,6 +498,12 @@ bool Runner::evaluate(const Inputs& in, const UiState& ui, const Panel& panel)
             memcpy(w, l.args.data(), sizeof w);
             grid3[0] = (w[21] + 15) / 16, grid3[1] = (w[20] + 7) / 8, grid3[2] = w[27] / k->cot;
         }
+        else if (k->own == 2 && l.args.size() >= 104)
+        {   // own e1 (src/shaders/e1.hlsl): 16 x 8 pixels per group; word 24 = W, 25 = H / 2
+            uint32_t w[26];
+            memcpy(w, l.args.data(), sizeof w);
+            grid3[0] = (w[24] + 15) / 16, grid3[1] = (w[25] * 2 + 7) / 8, grid3[2] = 1;
+        }
         auto bind_at = [&](uint16_t off) -> const bcm::LaunchBinding* {
             for (const bcm::LaunchBinding& b : l.bindings)
                 if (b.argOffset == off)
@@ -540,6 +547,16 @@ bool Runner::evaluate(const Inputs& in, const UiState& ui, const Panel& panel)
         a.insert(a.end(), (const uint8_t*)grid, (const uint8_t*)grid + 16);
         if (k->split)
             a.insert(a.end(), (const uint8_t*)one, (const uint8_t*)one + 16);
+        if (k->own == 2)   // own e1: conv3x3 and conv1x1 weights and both biases follow the grid (cbuffer PxArgs, WCB)
+            for (const auto& [arg, n] : {std::pair<uint16_t, size_t>{8, 9216}, {40, 4096}, {88, 64}, {176, 128}})
+            {
+                const bcm::LaunchBinding* b = bind_at(arg);
+                const size_t o = b ? b->offset : 0;
+                if (o + n <= wcpu_.size())
+                    a.insert(a.end(), wcpu_.begin() + o, wcpu_.begin() + o + n);
+                else
+                    a.insert(a.end(), n, 0);
+            }
 
         const uint32_t s0 = slot_;
         for (int j = 0; j < k->nsrv; ++j)

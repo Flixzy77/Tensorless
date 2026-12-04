@@ -13,6 +13,8 @@
 // Bindings: t0 input (arg 0), t1 weight buffer (args 8, 40, 88, 176), u0 arg 80, u1 = buffer of args 168 and 160.
 // Words: 24 = W, 25 = H/2. Grid: (W / 16, H / 8, 1); a group computes 16 x 8 pixels, all 32 + 64 channels.
 // Both input-channel groups are loaded in one stage; products in packed fp16, sums per 8-channel group in fp32.
+// WCB (used by the DLL): the weights come in the argument block after the grid, read through the constant cache, so a
+// group needs 8 KB of shared memory instead of 21 KB and more groups fit on an SM (0.70 -> 0.38 ms at 480 x 288).
 #define TX 16
 #define TY 8
 #define QX 8
@@ -21,8 +23,26 @@
 #define SW (TX + 2)
 #define SH (TY + 2)
 #define CG 2   // input channel groups of 8
+#ifdef SPLIT   // even and odd columns apart: 8 threads reading columns 2qx + k hit consecutive uint4 (no bank conflicts)
+#define SIDX(r, c) ((r) * SW + ((c) & 1) * (SW / 2) + ((c) >> 1))
+#else
+#define SIDX(r, c) ((r) * SW + (c))
+#endif
 
+#ifdef WCB   // weights appended to the argument block: conv3x3 [2][9][32] (uint4 = 8 fp16), conv1x1 [4][64], biases
+cbuffer PxArgs : register(b0) { uint4 PXP[25]; uint4 PXGRID; uint4 CW3[CG * 9 * 32]; uint4 CW1[4 * 64]; uint4 CB3[4]; uint4 CB1[8]; };
+#define W3(g, i) CW3[(g) * 288 + (i)]
+#define W1(g, o) CW1[(g) * 64 + (o)]
+float cbias(uint4 v, uint i) { const uint u = v[(i >> 1) & 3]; return f16tof32((i & 1u) ? (u >> 16) : (u & 0xffffu)); }
+#define BIAS3(i) cbias(CB3[(i) >> 3], (i))
+#define BIAS1(i) cbias(CB1[(i) >> 3], (i))
+#else
 cbuffer PxArgs : register(b0) { uint4 PXP[25]; uint4 PXGRID; };
+#define W3(g, i) sW[g][i]
+#define W1(g, o) sW1[g][o]
+#define BIAS3(i) bias(b3Off, (i))
+#define BIAS1(i) bias(b1Off, (i))
+#endif
 #define ARG(o) PXP[(o) >> 4][((o) >> 2) & 3]
 
 ByteAddressBuffer In : register(t0);
@@ -31,8 +51,10 @@ RWByteAddressBuffer OutA : register(u0);
 RWByteAddressBuffer OutCD : register(u1);
 
 groupshared uint4 sIn[CG][SH * SW];
+#ifndef WCB
 groupshared uint4 sW[CG][9 * 32];
 groupshared uint4 sW1[4][64];       // conv1x1 weights [in/8][out] (8 fp16 each)
+#endif
 groupshared uint4 sB[QX * QY][4];   // pooled A (fp16), 4 x 8 channels per pooled pixel
 
 half2 h2(uint u) { return half2(asfloat16((uint16_t)(u & 0xffffu)), asfloat16((uint16_t)(u >> 16))); }
@@ -71,12 +93,14 @@ void main(uint3 t3 : SV_GroupThreadID, uint3 gid : SV_GroupID)
         uint4 v = uint4(0, 0, 0, 0);
         if (y >= 0 && y < (int)H && x >= 0 && x < (int)W)
             v = In.Load4(inOff + ((g * H + (uint)y) * W + (uint)x) * 16);
-        sIn[g][r] = v;
+        sIn[g][SIDX(r / SW, r % SW)] = v;
     }
+#ifndef WCB
     for (uint k = tid; k < CG * 9 * 32; k += NT)
         sW[k / 288][k % 288] = Wt.Load4(w3Off + k * 16);
     for (uint j = tid; j < 4 * 64; j += NT)
         sW1[j / 64][j % 64] = Wt.Load4(w1Off + j * 16);
+#endif
     GroupMemoryBarrierWithGroupSync();
 
     // ---- conv3x3, 16 -> 32
@@ -95,10 +119,10 @@ void main(uint3 t3 : SV_GroupThreadID, uint3 gid : SV_GroupID)
             {
                 uint4 xv[4];
                 [unroll] for (uint p3 = 0; p3 < 4; ++p3)
-                    xv[p3] = sIn[g][(2 * qy + p3 / 2 + ky) * SW + 2 * qx + p3 % 2 + kx];
+                    xv[p3] = sIn[g][SIDX(2 * qy + p3 / 2 + ky, 2 * qx + p3 % 2 + kx)];
                 [unroll] for (uint c3 = 0; c3 < 8; ++c3)
                 {
-                    const uint4 wv = sW[g][(ky * 3 + kx) * 32 + cgl * 8 + c3];
+                    const uint4 wv = W3(g, (ky * 3 + kx) * 32 + cgl * 8 + c3);
                     [unroll] for (uint p4 = 0; p4 < 4; ++p4)
                         part[p4][c3] = dot8(xv[p4], wv, part[p4][c3]);
                 }
@@ -112,7 +136,7 @@ void main(uint3 t3 : SV_GroupThreadID, uint3 gid : SV_GroupID)
     const uint QXg = gid.x * QX + qx, QYg = gid.y * QY + qy;
     float b[8], m[8];
     [unroll] for (uint c6 = 0; c6 < 8; ++c6)
-        b[c6] = bias(b3Off, cgl * 8 + c6), m[c6] = 0.0f;
+        b[c6] = BIAS3(cgl * 8 + c6), m[c6] = 0.0f;
     [unroll] for (uint p6 = 0; p6 < 4; ++p6)
     {
         float v[8];
@@ -134,9 +158,9 @@ void main(uint3 t3 : SV_GroupThreadID, uint3 gid : SV_GroupID)
     float b1[4];
     [unroll] for (uint o0 = 0; o0 < 4; ++o0)
     {
-        b1[o0] = bias(b1Off, og * 4 + o0);
+        b1[o0] = BIAS1(og * 4 + o0);
         [unroll] for (uint g0 = 0; g0 < 4; ++g0)
-            wv1[o0][g0] = sW1[g0][og * 4 + o0];
+            wv1[o0][g0] = W1(g0, og * 4 + o0);
     }
     float c1[4][4];
     [unroll] for (uint pp = 0; pp < 4; ++pp)
