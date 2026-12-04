@@ -34,32 +34,13 @@ ByteAddressBuffer Bias : register(t2);
 RWByteAddressBuffer Full : register(u0);
 RWByteAddressBuffer Pool : register(u1);
 
-#if !E5M3 && !defined(NO_PIPE) && !defined(PIPE)   // e3, e4: faster with double buffering (e2: slower)
-#define PIPE
-#endif
-#ifdef PIPE   // double buffering: the next input-channel group is loaded while the current one is computed
-#define NB 2
-#else
-#define NB 1
-#endif
-groupshared uint4 sInB[NB][SH * SW];   // 8 input channels (fp16) per pixel
-groupshared uint4 sWB[NB][9 * COT];    // [tap][output channel][8 input channels]
-#define NIN ((SH * SW + NT - 1) / NT)
-#define NWT ((9 * COT + NT - 1) / NT)
+groupshared uint4 sIn[SH * SW];   // 8 input channels (fp16) per pixel
+groupshared uint4 sW[9 * COT];    // [tap][output channel][8 input channels]
 
 half2 h2(uint u) { return half2(asfloat16((uint16_t)(u & 0xffffu)), asfloat16((uint16_t)(u >> 16))); }
 // two unsigned 8-bit floats (low 16 bits of u) -> two fp16 (packed)
 uint e2h(uint u) { return ((u & 0xffu) << 7) | ((u & 0xff00u) << 15); }
 uint pack2(float a, float b) { return f32tof16(a) | (f32tof16(b) << 16); }
-uint4 load_in(uint inOff, uint g, uint H, uint W, uint y, uint x)
-{
-#if E5M3
-    const uint2 b = In.Load2(inOff + ((g * H + y) * W + x) * 8);
-    return uint4(e2h(b.x), e2h(b.x >> 16), e2h(b.y), e2h(b.y >> 16));
-#else
-    return In.Load4(inOff + ((g * H + y) * W + x) * 16);
-#endif
-}
 
 [RootSignature("CBV(b0), DescriptorTable(SRV(t0, numDescriptors = 3)), DescriptorTable(UAV(u0, numDescriptors = 2))")]
 [numthreads(NT, 1, 1)]
@@ -77,28 +58,27 @@ void main(uint3 t3 : SV_GroupThreadID, uint3 gid : SV_GroupID)
         [unroll] for (uint c = 0; c < 8; ++c)
             acc[p][c] = 0.0f;
 
-    // the tile texels and weights this thread loads for input-channel group g
-    uint4 rIn[NIN], rW[NWT];
-#define LOAD_REGS(g)                                                                                                    [unroll] for (uint li = 0; li < NIN; ++li)                                                                          {                                                                                                                       const uint i = tid + li * NT;                                                                                       const int y = y0 - 1 + (int)(i / SW), x = x0 - 1 + (int)(i % SW);                                                   rIn[li] = uint4(0, 0, 0, 0);                                                                                        if (i < SH * SW && y >= 0 && y < (int)H && x >= 0 && x < (int)W)                                                        rIn[li] = load_in(inOff, (g), H, W, (uint)y, (uint)x);                                                      }                                                                                                                   [unroll] for (uint lj = 0; lj < NWT; ++lj)                                                                          {                                                                                                                       const uint j = min(tid + lj * NT, 9 * COT - 1);                                                                     rW[lj] = Wt.Load4(wOff + (((g) * 9 + j / COT) * Cout + co0 + j % COT) * 16);                                    }
-#define STORE_REGS(bi)                                                                                                  [unroll] for (uint si = 0; si < NIN; ++si)                                                                              if (tid + si * NT < SH * SW)                                                                                            sInB[bi][tid + si * NT] = rIn[si];                                                                          [unroll] for (uint sj = 0; sj < NWT; ++sj)                                                                              if (tid + sj * NT < 9 * COT)                                                                                            sWB[bi][tid + sj * NT] = rW[sj];
-#ifdef PIPE
-    LOAD_REGS(0)
-    STORE_REGS(0)
-#endif
     for (uint g = 0; g < Cin / 8; ++g)
     {
-#ifdef PIPE
-        const uint bi = g & 1;
-        GroupMemoryBarrierWithGroupSync();          // buffer bi complete; buffer bi ^ 1 no longer read
-        if (g + 1 < Cin / 8)
-            LOAD_REGS(g + 1)                        // in flight while group g is computed
+        GroupMemoryBarrierWithGroupSync();
+        for (uint i = tid; i < SH * SW; i += NT)
+        {
+            const int y = y0 - 1 + (int)(i / SW), x = x0 - 1 + (int)(i % SW);
+            uint4 v = uint4(0, 0, 0, 0);
+            if (y >= 0 && y < (int)H && x >= 0 && x < (int)W)
+            {
+#if E5M3
+                const uint2 b = In.Load2(inOff + ((g * H + (uint)y) * W + (uint)x) * 8);
+                v = uint4(e2h(b.x), e2h(b.x >> 16), e2h(b.y), e2h(b.y >> 16));
 #else
-        const uint bi = 0;
-        GroupMemoryBarrierWithGroupSync();
-        LOAD_REGS(g)
-        STORE_REGS(0)
-        GroupMemoryBarrierWithGroupSync();
+                v = In.Load4(inOff + ((g * H + (uint)y) * W + (uint)x) * 16);
 #endif
+            }
+            sIn[i] = v;
+        }
+        for (uint j = tid; j < 9 * COT; j += NT)
+            sW[j] = Wt.Load4(wOff + ((g * 9 + j / COT) * Cout + co0 + j % COT) * 16);
+        GroupMemoryBarrierWithGroupSync();
 
         half2 part[4][8];
         [unroll] for (uint p2 = 0; p2 < 4; ++p2)
@@ -109,10 +89,10 @@ void main(uint3 t3 : SV_GroupThreadID, uint3 gid : SV_GroupID)
             {
                 uint4 xv[4];
                 [unroll] for (uint p3 = 0; p3 < 4; ++p3)
-                    xv[p3] = sInB[bi][(2 * qy + p3 / 2 + ky) * SW + 2 * qx + p3 % 2 + kx];
+                    xv[p3] = sIn[(2 * qy + p3 / 2 + ky) * SW + 2 * qx + p3 % 2 + kx];
                 [unroll] for (uint c3 = 0; c3 < 8; ++c3)
                 {
-                    const uint4 wv = sWB[bi][(ky * 3 + kx) * COT + cgl * 8 + c3];
+                    const uint4 wv = sW[(ky * 3 + kx) * COT + cgl * 8 + c3];
                     [unroll] for (uint p4 = 0; p4 < 4; ++p4)
                     {
                         half2 s = part[p4][c3];
@@ -127,10 +107,6 @@ void main(uint3 t3 : SV_GroupThreadID, uint3 gid : SV_GroupID)
         [unroll] for (uint p5 = 0; p5 < 4; ++p5)
             [unroll] for (uint c5 = 0; c5 < 8; ++c5)
                 acc[p5][c5] += (float)part[p5][c5].x + (float)part[p5][c5].y;
-#ifdef PIPE
-        if (g + 1 < Cin / 8)
-            STORE_REGS(bi ^ 1)
-#endif
     }
 
     const uint QXg = gid.x * QX + qx, QYg = gid.y * QY + qy;

@@ -238,11 +238,16 @@ bool Runner::init(ID3D12Device* dev, bool hdr, bool depthInverted, uint32_t maxR
         q->Signal(fe, 1);
         HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         fe->SetEventOnCompletion(1, ev);
-        WaitForSingleObject(ev, 10000);
+        const DWORD waited = WaitForSingleObject(ev, 10000);
         CloseHandle(ev);
         uint64_t freq = 0;
         q->GetTimestampFrequency(&freq);
         tsFreq_ = freq ? (double)freq : 1.0;
+        if (waited != WAIT_OBJECT_0 || fe->GetCompletedValue() < 1)
+        {   // the upload never finished: keep the objects alive (the GPU may still use them) and give up
+            up = nullptr;
+            return fail("weight upload did not finish in 10 s");
+        }
         fe->Release(), cl->Release(), al->Release(), q->Release();
     }
     up->Release();
@@ -487,7 +492,12 @@ bool Runner::evaluate(const Inputs& in, const UiState& ui, const Panel& panel)
     P.pre = in.preExposure > 0 ? in.preExposure : 1.0;
     P.reset = in.reset ? 1 : 0;
     static const char* outk[] = {"", "fast", "mid", "n"};
-    _putenv_s("HELIXSR_OUTKERNEL", outk[std::clamp(ui.outKernel, 0, 3)]);
+    static int outkSet = -1;   // the planner reads it from the environment: set it only when it changes
+    if (outkSet != std::clamp(ui.outKernel, 0, 3))
+    {
+        outkSet = std::clamp(ui.outKernel, 0, 3);
+        _putenv_s("HELIXSR_OUTKERNEL", outk[outkSet]);
+    }
     bcm::PlanOptions o;
     o.hdr = hdr_, o.displayResMv = true, o.depthInverted = depthInv_, o.autoExposure = hdr_, o.reactiveMask = false;
     const std::vector<bcm::Launch> L = bcm::plan(P, n_, o);
@@ -498,13 +508,33 @@ bool Runner::evaluate(const Inputs& in, const UiState& ui, const Panel& panel)
             k = find_kernel(l.name, false);
         return k;
     };
-    for (const bcm::Launch& l : L)   // every layer has a kernel: checked before anything is recorded
+    for (const bcm::Launch& l : L)   // every layer has a kernel and its shadow buffers: checked before recording
     {
         const gen::Kernel* k = pick(l);
         if (!k || !psos_.count(k->cso))
         {
             error_ = std::string("no kernel for ") + l.name;
             return false;
+        }
+        for (int j = 0; j < k->nsrv; ++j)   // a buffer read and written by one launch needs a shadow copy
+        {
+            if (k->srv[j].kind != 0)
+                continue;
+            for (const bcm::LaunchBinding& rb : l.bindings)
+                if (rb.argOffset == k->srv[j].param && rb.kind == bcm::BindBuffer)
+                    for (int u = 0; u < k->nuav; ++u)
+                        if (k->uav[u].kind == 0)
+                            for (const bcm::LaunchBinding& wb : l.bindings)
+                                if (wb.argOffset == k->uav[u].param && wb.role == rb.role && !shadow_[rb.role])
+                                {
+                                    shadow_[rb.role] = buffer(bufSize_[rb.role], D3D12_HEAP_TYPE_DEFAULT, false,
+                                                              D3D12_RESOURCE_STATE_COMMON);
+                                    if (!shadow_[rb.role])
+                                    {
+                                        error_ = "out of memory for a shadow buffer";
+                                        return false;
+                                    }
+                                }
         }
     }
 
