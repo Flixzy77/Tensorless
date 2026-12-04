@@ -45,6 +45,8 @@ std::string g_slot;
 bool g_canSwitch = false;
 std::atomic<ID3D12CommandQueue*> g_anyQueue{nullptr};   // first direct queue the game used (fallback)
 std::mutex g_mx;                                          // swap chain -> its queue, network stats
+std::atomic<int> g_capReq{0};                              // frame capture asked for in the menu (frames)
+std::string g_capMsg;                                      // frame capture status (g_mx)
 std::map<void*, ID3D12CommandQueue*> g_scQueue;
 thread_local bool t_inPresent = false;
 
@@ -405,6 +407,17 @@ void menu_window()
                 std::fill(std::begin(g_st.frame), std::end(g_st.frame), 0.0f);
                 std::fill(std::begin(g_st.net), std::end(g_st.net), 0.0f);
                 g_st.count = g_st.pos = 0;
+            }
+            if (ImGui::Button("Zapisz 16 klatek (diagnostyka)"))
+                g_capReq = 16;
+            {
+                std::string cm;
+                {
+                    std::lock_guard<std::mutex> lk(g_mx);
+                    cm = g_capMsg;
+                }
+                if (!cm.empty())
+                    ImGui::TextWrapped("%s", cm.c_str());
             }
             ImGui::Separator();
             changed |= ImGui::Checkbox("Własne kernele enkodera (szybsze)", &g_ui.ownKernels);
@@ -907,5 +920,13 @@ void report_info(const char* msg)
 {
     std::lock_guard<std::mutex> lk(g_mx);
     g_st.info = msg ? msg : "";
+}
+
+int take_capture_request() { return g_capReq.exchange(0); }
+
+void report_capture(const char* msg)
+{
+    std::lock_guard<std::mutex> lk(g_mx);
+    g_capMsg = msg ? msg : "";
 }
 }  // namespace gtx::overlay

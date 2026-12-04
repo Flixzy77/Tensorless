@@ -432,7 +432,22 @@ sl::Result hk_slEvaluateFeature(sl::Feature f, const sl::FrameToken& fr, const s
         log("command list state before evaluate: %s (heaps %u, compute root signature %p, pipeline %p)",
             haveState ? "known" : "unknown", snap.nheaps, (void*)snap.crs, (void*)snap.pso);
     }
+    if (const int nc = overlay::take_capture_request())
+        v.run->request_capture(nc);
     const bool ok = v.run->evaluate(in, ui, Panel{});
+    {
+        static int lastCap = -1;
+        static std::string lastPath;
+        const int cs = v.run->capture_state();
+        if (cs != lastCap || v.run->lastCapture != lastPath)
+        {
+            lastCap = cs, lastPath = v.run->lastCapture;
+            if (cs > 0)
+                overlay::report_capture(("Zapisuję klatki... (" + std::to_string(cs) + ")").c_str());
+            else if (!lastPath.empty())
+                overlay::report_capture(("Zapisano: " + lastPath).c_str());
+        }
+    }
     if (haveState)
         clstate::restore(cl, snap);
     if (!ok)

@@ -49,7 +49,22 @@ public:
     float mvMedian = -1, mvP99 = -1, mvMax = -1;
     uint32_t mvProbes = 0;
 
+    // frame capture (menu "Zapisz klatki"): the game's inputs of `frames` consecutive evaluates and the output of each,
+    // written to Tensorless\capture\<time>\ for offline replay (tools/replay_capture.py); 0 = idle
+    void request_capture(int frames) { capReq_ = frames; }
+    int capture_state() const { return capLeft_ + (int)cap_.size(); }
+    std::string lastCapture;
+
 private:
+    struct CapRes { ID3D12Resource* rb = nullptr; D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{}; UINT rows = 0;
+                    UINT64 rowBytes = 0; DXGI_FORMAT fmt{}; uint32_t useW = 0, useH = 0; };
+    struct CapFrame { uint64_t frame = 0; int idx = 0; std::string meta; CapRes r[4]; };   // color, mv, depth, out
+    void capture_copy(ID3D12GraphicsCommandList* cl, CapRes& c, ID3D12Resource* r, uint32_t w, uint32_t h);
+    void capture_poll();
+    volatile int capReq_ = 0;
+    int capLeft_ = 0, capIdx_ = 0;
+    std::wstring capDir_;
+    std::vector<CapFrame> cap_;
     void probe(ID3D12GraphicsCommandList* cl, ID3D12Resource* mv, uint32_t w, uint32_t h);
     ID3D12Resource* probeRb_ = nullptr;
     uint32_t probePitch_ = 0, probeW_ = 0, probeH_ = 0, probeBpp_ = 0;
