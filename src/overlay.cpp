@@ -140,19 +140,31 @@ void shutdown_gfx()
 }
 
 // ---------------------------------------------------------------------------------------------- input
+// wheel and characters arrive on the window thread; ImGui runs on the Present thread and is not thread-safe, so they
+// wait here until render() hands them over
+std::mutex g_inMx;
+std::vector<std::pair<int, float>> g_inQ;   // (0 wheel, delta) / (1 character, code)
+
 LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     if (g_ui.menu && ImGui::GetCurrentContext())
     {
-        ImGuiIO& io = ImGui::GetIO();
         switch (m)
         {
         case WM_MOUSEWHEEL:
-            io.AddMouseWheelEvent(0, (float)GET_WHEEL_DELTA_WPARAM(w) / WHEEL_DELTA);
+        {
+            std::lock_guard<std::mutex> lk(g_inMx);
+            if (g_inQ.size() < 256)
+                g_inQ.push_back({0, (float)GET_WHEEL_DELTA_WPARAM(w) / WHEEL_DELTA});
             return 0;
+        }
         case WM_CHAR:
-            io.AddInputCharacterUTF16((unsigned short)w);
+        {
+            std::lock_guard<std::mutex> lk(g_inMx);
+            if (g_inQ.size() < 256)
+                g_inQ.push_back({1, (float)(unsigned short)w});
             return 0;
+        }
         case WM_INPUT:   // keep the game from reading the mouse and keyboard while the menu is open
             return DefWindowProcW(h, m, w, l);
         case WM_MOUSEMOVE: case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK: case WM_RBUTTONDOWN:
@@ -657,6 +669,12 @@ void render(IDXGISwapChain* raw)
         ImGui::GetStyle().FontSizeBase = 18.0f * g_ui.uiScale;
     }
 
+    {
+        std::lock_guard<std::mutex> lk(g_inMx);
+        for (const auto& e : g_inQ)
+            e.first == 0 ? io.AddMouseWheelEvent(0, e.second) : io.AddInputCharacterUTF16((unsigned short)e.second);
+        g_inQ.clear();
+    }
     ImGui_ImplDX12_NewFrame();
     ImGui::NewFrame();
     if (g_ui.perf > 0)

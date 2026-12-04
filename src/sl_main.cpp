@@ -7,6 +7,7 @@
 #include "runner.h"
 #include "ui.h"
 #include "overlay.h"
+#include "cl_state.h"
 #include <algorithm>
 #include <d3d11.h>
 #include "sl.h"
@@ -40,6 +41,7 @@ struct Tag
     ID3D12Resource* res = nullptr;
     uint32_t state = 0;
     sl::Extent ext{};
+    uint64_t setAt = 0;   // g_evals when the game last set this tag (stale-tag check)
 };
 
 struct Viewport
@@ -114,6 +116,7 @@ void record_tags(uint32_t vp, const sl::ResourceTag* tags, uint32_t n)
         t->res = (ID3D12Resource*)tags[i].resource->native;
         t->state = tags[i].resource->state;
         t->ext = tags[i].extent;
+        t->setAt = g_evals;
     }
 }
 
@@ -318,6 +321,14 @@ sl::Result hk_slEvaluateFeature(sl::Feature f, const sl::FrameToken& fr, const s
         else
             ++i;
     Viewport& v = g_vp[vp];
+    {   // Streamline tags live until Present at most; count evaluates that reuse a tag set before the previous one
+        static uint64_t stale = 0, fresh = 0;
+        const bool old = v.color.setAt + 1 < g_evals || v.mv.setAt + 1 < g_evals || v.out.setAt + 1 < g_evals;
+        ++(old ? stale : fresh);
+        if (fresh + stale == 300 || (old && stale == 1))
+            log("tags: %llu evaluates with tags set since the previous evaluate, %llu reusing older tags",
+                (unsigned long long)fresh, (unsigned long long)stale);
+    }
     if (!v.color.res || !v.mv.res || !v.out.res)
     {
         LOGN("slEvaluateFeature(DLSS): missing tags (color %p, mv %p, output %p)", (void*)v.color.res,
@@ -409,7 +420,21 @@ sl::Result hk_slEvaluateFeature(sl::Feature f, const sl::FrameToken& fr, const s
             mvh, in.mvDisplayRes, v.jx, v.jy, v.mvsx, v.mvsy, v.color.state, v.mv.state, v.out.state);
     }
     const UiState ui = g_ui;   // one copy per frame: the menu (Present thread) may change g_ui meanwhile
-    if (!v.run->evaluate(in, ui, Panel{}))
+    // the game's command-list state goes back after our work, as Streamline does (cl_state.h)
+    clstate::install(cl);
+    clstate::State snap;
+    const bool haveState = clstate::snapshot(cl, snap);
+    static int stateLog = 0;
+    if (stateLog < 3)
+    {
+        ++stateLog;
+        log("command list state before evaluate: %s (heaps %u, compute root signature %p, pipeline %p)",
+            haveState ? "known" : "unknown", snap.nheaps, (void*)snap.crs, (void*)snap.pso);
+    }
+    const bool ok = v.run->evaluate(in, ui, Panel{});
+    if (haveState)
+        clstate::restore(cl, snap);
+    if (!ok)
     {
         LOGN("evaluate failed: %s", v.run->error().c_str());
         return sl::Result::eErrorComputeFailed;

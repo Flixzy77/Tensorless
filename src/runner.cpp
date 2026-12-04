@@ -14,7 +14,7 @@
 
 namespace gtx {
 namespace {
-const uint32_t RING = 4, DESC_PER_FRAME = 1024, CB_PER_FRAME = 256 * 1024, SKBUF_BYTES = 4u << 20;
+const uint32_t RING = 6, DESC_PER_FRAME = 1024, CB_PER_FRAME = 256 * 1024, SKBUF_BYTES = 4u << 20;
 
 inline D3D12_RESOURCE_STATES S(uint32_t v) { return (D3D12_RESOURCE_STATES)v; }
 inline uint32_t U(D3D12_RESOURCE_STATES v) { return (uint32_t)v; }
@@ -281,6 +281,11 @@ bool Runner::init(ID3D12Device* dev, bool hdr, bool depthInverted, uint32_t maxR
     if (!qrb_)
         return fail("query readback");
     qrb_->Map(0, nullptr, (void**)&qmap_);
+    // frame marks: the GPU writes the number of each finished frame here (WriteBufferImmediate), so a ring slot is
+    // only reused once the GPU is done with the frame that used it last
+    markRb_ = buffer(256, D3D12_HEAP_TYPE_READBACK, false, D3D12_RESOURCE_STATE_COPY_DEST);
+    if (markRb_ && SUCCEEDED(markRb_->Map(0, nullptr, (void**)&markMap_)))
+        markMap_[0] = 0;
     skbuf_ = buffer(SKBUF_BYTES, D3D12_HEAP_TYPE_DEFAULT, true, D3D12_RESOURCE_STATE_COMMON);
     if (!skbuf_)
         return fail("split-K scratch");
@@ -305,7 +310,7 @@ Runner::~Runner()
     for (auto& i : imgs_) rel(i.res);
     for (auto& p : psos_) rel(p.second.pso), rel(p.second.rs);
     rel(prep_.pso), rel(prep_.rs), rel(blit_.pso), rel(blit_.rs);
-    rel(wbuf_), rel(skbuf_), rel(heap_), rel(cbRing_), rel(qheap_), rel(qrb_), rel(probeRb_), rel(dev_);
+    rel(wbuf_), rel(skbuf_), rel(heap_), rel(cbRing_), rel(qheap_), rel(qrb_), rel(markRb_), rel(probeRb_), rel(dev_);
 }
 
 void Runner::to(ID3D12GraphicsCommandList*, ID3D12Resource* r, D3D12_RESOURCE_STATES st)
@@ -393,6 +398,42 @@ void Runner::uavBuf(ID3D12Resource* r, uint64_t size, uint32_t slot)
     dev_->CreateUnorderedAccessView(r, nullptr, &v, cpuDesc(slot));
 }
 
+// the slot of frame_ was last used by frame frame_ - RING: wait a little for the GPU to finish it, else skip this frame
+bool Runner::ring_free()
+{
+    if (!markMap_ || frame_ < RING)
+        return true;
+    const uint32_t need = (uint32_t)(frame_ - RING + 1);   // marks hold "frame index + 1"
+    for (int i = 0; i < 200; ++i)
+    {
+        if ((int32_t)(*(volatile uint32_t*)markMap_ - need) >= 0)
+            return true;
+        Sleep(0);
+        if (i > 20)
+            Sleep(1);
+    }
+    if (++skipped_ <= 5)
+        log("ring slot %u still in use by the GPU (frame %llu done up to %u): frame skipped", (unsigned)(frame_ % RING),
+            (unsigned long long)frame_, *(volatile uint32_t*)markMap_);
+    return false;
+}
+
+void Runner::mark(ID3D12GraphicsCommandList* cl)
+{
+    if (!markRb_ || markBroken_)
+        return;
+    ID3D12GraphicsCommandList2* cl2 = nullptr;
+    if (FAILED(cl->QueryInterface(IID_PPV_ARGS(&cl2))) || !cl2)
+    {
+        markBroken_ = true, markMap_ = nullptr;   // no WriteBufferImmediate: rings run without the check
+        log("frame marks unavailable (no ID3D12GraphicsCommandList2)");
+        return;
+    }
+    const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER p{markRb_->GetGPUVirtualAddress(), (UINT)(frame_ + 1)};
+    cl2->WriteBufferImmediate(1, &p, nullptr);
+    cl2->Release();
+}
+
 uint64_t Runner::cb(const void* data, size_t n)
 {
     const uint32_t r = (uint32_t)(frame_ % RING);
@@ -418,6 +459,11 @@ bool Runner::evaluate(const Inputs& in, const UiState& ui, const Panel& panel)
     if (!cl || !color || !mvsrc || !out)
     {
         error_ = "game passed no color / motion vectors / output";
+        return false;
+    }
+    if (!ring_free())
+    {
+        error_ = "GPU more than 5 frames behind: frame skipped (ring slot still in use)";
         return false;
     }
     const uint32_t r = (uint32_t)(frame_ % RING);
@@ -645,6 +691,7 @@ bool Runner::evaluate(const Inputs& in, const UiState& ui, const Panel& panel)
     state_.erase(color), state_.erase(mvsrc), state_.erase(out);
     mvSwap_ = !mvSwap_;
     pjx_ = P.jx, pjy_ = P.jy, hasPrev_ = true;
+    mark(cl);
     ++n_, ++frame_;
     return true;
 }
@@ -780,7 +827,7 @@ void Runner::overlay(const Inputs& in, const UiState& ui, const Panel& panel)
 {
     auto* cl = in.cl;
     auto* out = in.out;
-    if (!cl || !out || panel.lines.empty())
+    if (!cl || !out || panel.lines.empty() || !ring_free())
         return;
     const uint32_t r = (uint32_t)(frame_ % RING);
     slot_ = r * DESC_PER_FRAME;
@@ -793,6 +840,7 @@ void Runner::overlay(const Inputs& in, const UiState& ui, const Panel& panel)
     to(cl, out, outSt);
     flush(cl);
     state_.erase(out);
+    mark(cl);
     ++frame_;
 }
 }  // namespace gtx
