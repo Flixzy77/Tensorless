@@ -6,6 +6,7 @@ output can be compared with the full-size picture. Prints the time of every disp
 """
 import argparse
 import math
+import os
 import re
 import struct
 import subprocess
@@ -44,6 +45,7 @@ KMAP = {   # kernel name: (kernel directory, config name, cso)
 }
 for _k in ("luma_convert", "reduce_sum", "auto_exposure_copy", "copy_exposure", "clear_buffer"):
     KMAP["cuda_%s_kernel" % _k] = (_k, _k, "px_" + _k)
+OWN_E1 = set()   # --own: Tensorless' own e1 (src/shaders/e1.hlsl -D WCB): weights after the grid in the argument block
 OWN = {}   # --own: Tensorless' own conv3x3 kernels (entry -> (cso, output channels per group)), from gen_dll_tables.OWN
 FMT = {"DXGI_FORMAT_R16G16B16A16_FLOAT": (10, 8), "DXGI_FORMAT_R16G16_FLOAT": (34, 4),
        "DXGI_FORMAT_R32_FLOAT": (41, 4), "DXGI_FORMAT_R16_FLOAT": (54, 2)}
@@ -113,7 +115,7 @@ def plan(P, n, out_kernel):
 
 class Frame:
     def __init__(self, dev, P, blob):
-        self.dev, self.P = dev, P
+        self.dev, self.P, self.blob = dev, P, blob
         self.state = {}
         self.bufs = [dev.buffer(b, uav=True) for _, b in netplan.buffers(P)]
         self.bsize = [b for _, b in netplan.buffers(P)]
@@ -135,7 +137,7 @@ class Frame:
         call(self.heap, 9, C.byref(self.cpu), types=(VP,), res=VP)
         call(self.heap, 10, C.byref(self.gpu), types=(VP,), res=VP)
         self.inc = call(dev.d, 15, 0, types=(U32,), res=U32)
-        self.cb = dev.buffer(256 * 64 * 4, 2, state=0xAC3)
+        self.cb = dev.buffer(256 * 1024, 2, state=0xAC3)
         self.qh = create(dev.d, 39, ((U32 * 3)(1, 128, 0),), (VP,), D.IID_QHEAP)
         self.qrb = dev.buffer(128 * 8, 3, state=COPY_DST)
         self.pso = {}
@@ -188,6 +190,12 @@ class Frame:
         call(self.dev.list, 16, d, 0, 0, 0, s, None, types=(VP, U32, U32, U32, VP, VP), res=None)
 
     def kernel(self, name):
+        if name not in self.cfg and name in OWN_E1:
+            b = [{"kind": "buf", "slot": s_, "param": p} for p, s_ in ((0, 0), (8, 1), (80, 2), (168, 3))]
+            self.cfg[name] = {"buffers": {str(p): {"slot": s_} for p, s_ in
+                                          ((0, 0), (8, 1), (40, 1), (88, 1), (176, 1), (80, 2), (168, 3), (160, 3))},
+                              "srv": b[:2], "uav": b[2:], "param_bytes": 400, "split": False, "own_e1": True}
+            self.pso[name] = self.dev.pipeline((CSO / "px_own_e1.cso").read_bytes())
         if name not in self.cfg and name in OWN:
             cso, cot = OWN[name]
             b = [{"kind": "buf", "slot": i, "param": p} for i, p in enumerate((0, 8, 56, 40, 24))]
@@ -206,7 +214,7 @@ class Frame:
 
     def run(self, launches, uploads_fn, swap):
         dev, L = self.dev, self.dev.list
-        cbs = bytearray(256 * 64 * 4)
+        cbs = bytearray(256 * 1024)
         dev.begin()
         keep = []
         uploads_fn(self, keep)
@@ -243,6 +251,7 @@ class Frame:
                 return self.bufs[b["role"]], b
             pb = cfg["param_bytes"]
             args = bytearray(s["args"][:pb])
+            args += bytes(max(0, pb - len(args)))
             for param, info in cfg["buffers"].items():
                 b = bind[int(param)]
                 off = b["woff"] if b["kind"] == "Weight" else b["offset"]
@@ -252,9 +261,16 @@ class Frame:
             if cfg.get("own"):   # own conv3x3 kernel: 16 x 8 pixel tiles, words 20/21 = H/W, 27 = Cout
                 w = struct.unpack_from("<28I", s["args"], 0)
                 grid = ((w[21] + 15) // 16, (w[20] + 7) // 8, w[27] // cfg["own"])
+            if cfg.get("own_e1"):   # own e1: 16 x 8 pixel tiles, word 24 = W, 25 = H / 2
+                w = struct.unpack_from("<26I", s["args"], 0)
+                grid = ((w[24] + 15) // 16, (w[25] * 2 + 7) // 8, 1)
             cb = bytes(args) + struct.pack("<4I", *grid, 0)
             if cfg["split"]:
                 cb += struct.pack("<4I", 1, 0, 0, 0)
+            if cfg.get("own_e1"):
+                for arg, n in ((8, 9216), (40, 4096), (88, 64), (176, 128)):
+                    o = bind[arg]["woff"]
+                    cb += bytes(self.blob[o:o + n])
             cbs[cbo:cbo + len(cb)] = cb
             need = {}
             srv0 = slot
@@ -394,6 +410,8 @@ def main():
     if a.own:
         import gen_dll_tables
         OWN.update({e: (c, cot) for e, (c, _, cot) in gen_dll_tables.OWN.items()})
+        if not os.environ.get("NO_OWN_E1"):
+            OWN_E1.add(gen_dll_tables.OWN_E1[0])
     for item in filter(None, a.enc.split(",")):
         e, v = item.split("=")
         for k, (kd, cn, cso) in list(KMAP.items()):

@@ -32,6 +32,9 @@ OWN = {
     N + "conv_3x3_pool_128_064_008_fp16_fp16_kernel": ("px_own_f16_c32", 0, 32),
     N + "conv_3x3_pool_064_064_008_fp16_fp16_kernel": ("px_own_f16_c32", 0, 32),
 }
+# own e1 (src/shaders/e1.hlsl -D WCB): t0 input (arg 0), t1 weights, u0 arg 80, u1 the buffer of args 168 and 160;
+# the runner appends the weights to the argument block (own = 2)
+OWN_E1 = (N + "conv_3x3_pool_conv_1x1_pool_512_032_008_fp16_e5m3_kernel", "px_own_e1")
 
 
 def kernels():
@@ -40,7 +43,7 @@ def kernels():
          "struct Bind { uint16_t param; uint8_t kind; uint8_t slot; };   // kind: 0 buffer, 1 texture / surface",
          "struct Kernel { const char* name; const char* cso; uint32_t paramBytes; uint8_t split;",
          "                uint8_t nbuf, nsrv, nuav; Bind buf[12]; Bind srv[16]; Bind uav[8];",
-         "                uint8_t own = 0; uint8_t cot = 0; };   // own 1: conv3x3 tile kernel, grid from H, W, Cout",
+         "                uint8_t own = 0; uint8_t cot = 0; };   // own 1: conv3x3 tile kernel, grid from H, W, Cout; 2: e1",
          "static const Kernel kKernels[] = {"]
     for entry, (kd, cn, cso) in KERNELS.items():
         d = KD / kd
@@ -59,6 +62,8 @@ def kernels():
     for entry, (cso, _, cot) in OWN.items():
         L.append('  {"%s", "%s.cso", 392, 0, 5, 3, 2, {{0, 0, 0}, {8, 0, 1}, {56, 0, 2}, {40, 0, 3}, {24, 0, 4}}, '
                  '{{0, 0, 0}, {8, 0, 1}, {56, 0, 2}}, {{40, 0, 3}, {24, 0, 4}}, 1, %d},' % (entry, cso, cot))
+    L.append('  {"%s", "%s.cso", 400, 0, 8, 2, 2, {{0, 0, 0}, {8, 0, 1}, {40, 0, 1}, {88, 0, 1}, {176, 0, 1}, {80, 0, 2}, '
+             '{168, 0, 3}, {160, 0, 3}}, {{0, 0, 0}, {8, 0, 1}}, {{80, 0, 2}, {168, 0, 3}}, 2, 0},' % OWN_E1)
     L += ["};", "}  // namespace gen", ""]
     (OUT / "kernels_gen.h").write_text("\n".join(L))
     return [c for _, _, c in KERNELS.values()]

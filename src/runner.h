@@ -84,6 +84,7 @@ private:
     std::vector<uint64_t> bufSize_;
     std::map<int, ID3D12Resource*> shadow_;
     ID3D12Resource* wbuf_ = nullptr;
+    std::vector<uint8_t> wcpu_;   // CPU copy of the weight blob (own e1 takes its weights in the argument block)
     uint64_t wsize_ = 0;
     ID3D12Resource* skbuf_ = nullptr;
     std::vector<Img> imgs_;
