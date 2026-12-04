@@ -24,7 +24,7 @@ KD = ROOT / "build" / "kernels"
 CSO = ROOT / "build" / "cso"
 N = "dltss_nchw8_"
 KMAP = {   # kernel name: (kernel directory, config name, cso)
-    N + "conv_3x3_pool_conv_1x1_pool_512_032_008_fp16_e5m3_kernel": ("e1_pk", "e1", "px_e1_pk"),
+    N + "conv_3x3_pool_conv_1x1_pool_512_032_008_fp16_e5m3_kernel": ("e1_fam", "e1", "px_e1_fam"),
     N + "conv_3x3_pool_128_064_008_e5m3_fp16_kernel": ("e2_pk", "e2", "px_e2_pk"),
     N + "conv_3x3_pool_128_064_008_fp16_fp16_kernel": ("e3_pk", "e3", "px_e3_pk"),
     N + "conv_3x3_pool_064_064_008_fp16_fp16_kernel": ("e4_pk", "e4", "px_e4_pk"),

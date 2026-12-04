@@ -566,6 +566,20 @@ void render(IDXGISwapChain* raw)
         s.net[s.pos] = netThis;
         s.pos = (s.pos + 1) % HIST;
         s.count = std::min(s.count + 1, HIST);
+        // every 5 s a line in Tensorless.log: tests in the game read FPS and network time from it
+        static double logMs = 0, sumNet = 0, worst = 0;
+        static int frames = 0, nets = 0;
+        const float fms = s.frame[(s.pos - 1 + HIST) % HIST];
+        logMs += fms, ++frames, worst = std::max(worst, (double)fms);
+        if (netThis > 0)
+            sumNet += netThis, ++nets;
+        if (logMs >= 5000.0)
+        {
+            log("perf: %.1f FPS (%.2f ms avg, worst %.1f ms), network %s%.2f ms over %d frames, render %ux%u -> %ux%u %s, "
+                "own kernels %d", frames * 1000.0 / logMs, logMs / frames, worst, nets ? "" : "inactive ",
+                nets ? sumNet / nets : 0.0, nets, s.rw, s.rh, s.ow, s.oh, s.mode, (int)g_ui.ownKernels);
+            logMs = sumNet = worst = 0, frames = nets = 0;
+        }
     }
     s.last = now;
 
