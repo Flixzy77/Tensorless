@@ -25,6 +25,12 @@ def main():
     a = ap.parse_args()
     GEN.mkdir(parents=True, exist_ok=True)
     subprocess.run([sys.executable, str(ROOT / "tools" / "gen_dll_tables.py")], check=True)
+    sys.path.insert(0, str(ROOT / "tools"))
+    import gen_dll_tables
+    for cso, e5m3, cot in sorted(set(gen_dll_tables.OWN.values())):   # own kernels (src/shaders/conv3x3.hlsl)
+        subprocess.run([a.dxc, "-T", "cs_6_6", "-E", "main", "-O3", "-HV", "2021", "-enable-16bit-types",
+                        "-D", "E5M3=%d" % e5m3, "-D", "COT=%d" % cot, "-Fo", str(ROOT / "build" / "cso" / (cso + ".cso")),
+                        str(ROOT / "src" / "shaders" / "conv3x3.hlsl")], check=True)
     out = "#pragma once\n"
     for s, n in (("prep", "kPrepCso"), ("blit", "kBlitCso")):
         cso = GEN / (s + ".cso")

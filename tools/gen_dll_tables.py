@@ -25,6 +25,13 @@ KERNELS = {   # e1-e3: family scheduler (tools/family_enc.py), faster on the GTX
 for name in ("k4", "k7", "k9", "k10", "k11", "k5", "k5f", "k5n", "k8_hdr_mvdiff_mvhi", "k8_ldr_mvdiff_mvhi",
              "luma_convert", "reduce_sum", "auto_exposure_copy", "copy_exposure", "clear_buffer"):
     KERNELS[ENTRY[name]] = (name, name, "px_" + name)
+# Tensorless' own kernels (src/shaders/conv3x3.hlsl, compiled by build_dll.py): entry -> (cso, input e5m3, output channels
+# per group). Bindings fixed by the shader: t0 arg 0, t1 arg 8, t2 arg 56, u0 arg 40, u1 arg 24.
+OWN = {
+    N + "conv_3x3_pool_128_064_008_e5m3_fp16_kernel": ("px_own_e5_c32", 1, 32),
+    N + "conv_3x3_pool_128_064_008_fp16_fp16_kernel": ("px_own_f16_c32", 0, 32),
+    N + "conv_3x3_pool_064_064_008_fp16_fp16_kernel": ("px_own_f16_c32", 0, 32),
+}
 
 
 def kernels():
@@ -32,7 +39,8 @@ def kernels():
          "#include <cstdint>", "namespace gen {",
          "struct Bind { uint16_t param; uint8_t kind; uint8_t slot; };   // kind: 0 buffer, 1 texture / surface",
          "struct Kernel { const char* name; const char* cso; uint32_t paramBytes; uint8_t split;",
-         "                uint8_t nbuf, nsrv, nuav; Bind buf[12]; Bind srv[16]; Bind uav[8]; };",
+         "                uint8_t nbuf, nsrv, nuav; Bind buf[12]; Bind srv[16]; Bind uav[8];",
+         "                uint8_t own = 0; uint8_t cot = 0; };   // own 1: conv3x3 tile kernel, grid from H, W, Cout",
          "static const Kernel kKernels[] = {"]
     for entry, (kd, cn, cso) in KERNELS.items():
         d = KD / kd
@@ -48,6 +56,9 @@ def kernels():
             return "{" + ", ".join("{%d, %d, %d}" % t for t in v) + "}" if v else "{}"
         L.append('  {"%s", "%s.cso", %d, %d, %d, %d, %d, %s, %s, %s},' % (
             entry, cso, j["param_bytes"], split, len(bufs), len(srv), len(uav), arr(bufs), arr(srv), arr(uav)))
+    for entry, (cso, _, cot) in OWN.items():
+        L.append('  {"%s", "%s.cso", 392, 0, 5, 3, 2, {{0, 0, 0}, {8, 0, 1}, {56, 0, 2}, {40, 0, 3}, {24, 0, 4}}, '
+                 '{{0, 0, 0}, {8, 0, 1}, {56, 0, 2}}, {{40, 0, 3}, {24, 0, 4}}, 1, %d},' % (entry, cso, cot))
     L += ["};", "}  // namespace gen", ""]
     (OUT / "kernels_gen.h").write_text("\n".join(L))
     return [c for _, _, c in KERNELS.values()]
