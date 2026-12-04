@@ -16,6 +16,7 @@ import netplan
 ROOT = Path(__file__).resolve().parent.parent
 N = "dltss_nchw8_"
 OUTK = N + "bilinear_upsample_conv_1x1_conv_1x1_aniso_gaussian_dfn_mid_3x3_128_032_032_048_032_e5m3_fp16_kernel"
+COUT = {"e2": 128, "e3": 128, "e4": 256}
 LAYERS = {   # name: (entry, input is e5m3)
     "e2": (N + "conv_3x3_pool_128_064_008_e5m3_fp16_kernel", True),
     "e3": (N + "conv_3x3_pool_128_064_008_fp16_fp16_kernel", False),
@@ -92,7 +93,7 @@ def main():
     out = {}
     for k, vs in samples.items():
         v = np.concatenate(vs, 1)
-        out[k] = dict(info[k], max=v.max(1).tolist(), p9999=np.percentile(v, 99.99, 1).tolist(),
+        out[k] = dict(info[k], cout=COUT[k], max=v.max(1).tolist(), p9999=np.percentile(v, 99.99, 1).tolist(),
                       p999=np.percentile(v, 99.9, 1).tolist(), mean=v.mean(1).tolist(),
                       negative=float((v < 0).mean()))
         print("%s: %d channels, max %.3f, p99.99 median %.3f, negative values %.4f%%" % (
