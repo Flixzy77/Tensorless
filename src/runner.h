@@ -86,6 +86,7 @@ private:
     std::map<int, ID3D12Resource*> shadow_;
     ID3D12Resource* wbuf_ = nullptr;
     std::vector<uint8_t> wcpu_;
+    std::map<std::string, uint32_t> i8Off_;   // int8 layer -> its weights region in the weight buffer
     bool cbOverflow_ = false;
     int lastDirect_ = -1;
     int lastMvlo_ = -1;     // last motion vector path logged   // last output path logged (direct write / copy)

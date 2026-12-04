@@ -2,6 +2,7 @@
 // lib/model (Apache 2.0, compiled in unchanged); kernels: translated locally from the game's own nvngx_dlss.dll.
 #include "runner.h"
 #include "kernels_gen.h"
+#include "i8_gen.h"
 #include "shaders_gen.h"
 #ifndef DXGI_FORMAT_DEFINED
 #define DXGI_FORMAT_DEFINED 1
@@ -34,19 +35,77 @@ std::vector<uint8_t> read_file(const std::wstring& p)
     return v;
 }
 
-// own: prefer Tensorless' own kernel for this layer when there is one (src/shaders/conv3x3.hlsl)
-const gen::Kernel* find_kernel(const char* name, bool own = false)
+// own: prefer Tensorless' own kernel for this layer when there is one (src/shaders/conv3x3.hlsl); i8: its int8 variant
+const gen::Kernel* find_kernel(const char* name, bool own = false, bool i8 = false)
 {
-    const gen::Kernel* base = nullptr;
+    const gen::Kernel *base = nullptr, *mine = nullptr;
     for (const gen::Kernel& k : gen::kKernels)
         if (!strcmp(k.name, name))
         {
-            if (k.own && own)
+            if (k.own && own && i8 && k.i8)
                 return &k;
+            if (k.own && own && !k.i8 && !mine)
+                mine = &k;
             if (!k.own && !base)
                 base = &k;
         }
-    return base;
+    return mine ? mine : base;
+}
+
+float half_to_float(uint16_t h)
+{
+    const uint32_t s = (h & 0x8000u) << 16, e = (h >> 10) & 0x1f, m = h & 0x3ff;
+    uint32_t f;
+    if (e == 0)
+        f = m ? 0 : s;   // subnormals as 0 (weights of this size are far above them)
+    else if (e == 31)
+        f = s | 0x7f800000u | (m << 13);
+    else
+        f = s | ((e + 112) << 23) | (m << 13);
+    if (e == 0 && m)
+    {
+        float v = (float)m / 16777216.0f;   // 2^-24 * m
+        return s ? -v : v;
+    }
+    float v;
+    memcpy(&v, &f, 4);
+    return v;
+}
+
+// int8 weights region of an own conv3x3 layer (same as tools/i8quant.py): input channel i is quantized in the kernel
+// with scale sx[i]; W' = W * sx folded per input channel, one scale per output channel, q = round(W' / s)
+void i8_region(const uint8_t* w16, uint32_t cin, uint32_t cout, const float* sx, std::vector<uint8_t>& out)
+{
+    const size_t n = (size_t)cin * 9 * cout;
+    std::vector<float> s(cout, 0.0f);
+    auto at = [&](uint32_t g, uint32_t t, uint32_t o, uint32_t c) {
+        uint16_t h;
+        memcpy(&h, w16 + ((((size_t)g * 9 + t) * cout + o) * 8 + c) * 2, 2);
+        return half_to_float(h) * sx[g * 8 + c];
+    };
+    for (uint32_t g = 0; g < cin / 8; ++g)
+        for (uint32_t t = 0; t < 9; ++t)
+            for (uint32_t o = 0; o < cout; ++o)
+                for (uint32_t c = 0; c < 8; ++c)
+                    s[o] = std::max(s[o], std::fabs(at(g, t, o, c)));
+    for (float& v : s)
+        v = v > 0 ? v / 127.0f : 1.0f;
+    const size_t base = out.size();
+    out.resize(base + n + 4 * cout + 4 * cin);
+    for (uint32_t g = 0; g < cin / 8; ++g)
+        for (uint32_t t = 0; t < 9; ++t)
+            for (uint32_t o = 0; o < cout; ++o)
+                for (uint32_t c = 0; c < 8; ++c)
+                {
+                    const float q = std::nearbyint(at(g, t, o, c) / s[o]);
+                    out[base + (((size_t)g * 9 + t) * cout + o) * 8 + c] = (uint8_t)(int8_t)std::clamp(q, -127.0f, 127.0f);
+                }
+    memcpy(out.data() + base + n, s.data(), 4 * cout);
+    for (uint32_t i = 0; i < cin; ++i)
+    {
+        const float inv = 1.0f / sx[i];
+        memcpy(out.data() + base + n + 4 * cout + 4 * i, &inv, 4);
+    }
 }
 
 DXGI_FORMAT srv_format(DXGI_FORMAT f)
@@ -205,6 +264,29 @@ bool Runner::init(ID3D12Device* dev, bool hdr, bool depthInverted, uint32_t maxR
         return fail("Tensorless\\weights.bin missing or wrong size");
     if (!bcm::build_weight_blob(bcm::NetNCHW8, canon.data(), canon.size(), blob))
         return fail("weight blob");
+    {   // int8 weight regions of the own conv3x3 layers (scales from the build's calibration), after the blob
+        bcm::PlanOptions po;
+        po.hdr = hdr, po.displayResMv = true, po.autoExposure = hdr;
+        const std::vector<bcm::Launch> pl = bcm::plan(P, 1, po);
+        for (uint32_t i = 0; i < gen::kI8Count; ++i)
+        {
+            const gen::I8Layer& il = gen::kI8Layers[i];
+            for (const bcm::Launch& l : pl)
+                if (!strcmp(l.name, il.name))
+                    for (const bcm::LaunchBinding& b : l.bindings)
+                        if (b.argOffset == 8 && b.kind == bcm::BindWeight &&
+                            b.offset + (uint64_t)il.cin * 9 * il.cout * 2 <= blob.size())
+                        {
+                            // a copy: i8_region appends to blob, which may move its data
+                            const std::vector<uint8_t> w16(blob.begin() + b.offset,
+                                                           blob.begin() + b.offset + (size_t)il.cin * 9 * il.cout * 2);
+                            blob.resize((blob.size() + 255) / 256 * 256);
+                            i8Off_[il.name] = (uint32_t)blob.size();
+                            i8_region(w16.data(), il.cin, il.cout, il.sx, blob);
+                        }
+        }
+        log("int8 layers: %zu of %u ready", i8Off_.size(), gen::kI8Count);
+    }
     wsize_ = blob.size();
     wcpu_ = blob;
     wbuf_ = buffer(wsize_, D3D12_HEAP_TYPE_DEFAULT, false, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -529,7 +611,7 @@ bool Runner::evaluate(const Inputs& in, const UiState& ui, const Panel& panel)
     const std::vector<bcm::Launch> L = bcm::plan(P, n_, o);
     // own kernels only with the argument words they need, else the translated kernel of the layer
     auto pick = [&](const bcm::Launch& l) -> const gen::Kernel* {
-        const gen::Kernel* k = find_kernel(l.name, ui.ownKernels);
+        const gen::Kernel* k = find_kernel(l.name, ui.ownKernels, ui.int8 && i8Off_.count(l.name));
         if (k && ((k->own == 1 && l.args.size() < 112) || (k->own == 2 && l.args.size() < 104)))
             k = find_kernel(l.name, false);
         return k;
@@ -682,7 +764,10 @@ bool Runner::evaluate(const Inputs& in, const UiState& ui, const Panel& panel)
         for (int j = 0; j < k->nbuf; ++j)
             if (const bcm::LaunchBinding* b = bind_at(k->buf[j].param))
             {
-                const uint64_t v = ((uint64_t)(k->buf[j].slot + 1) << 40) | b->offset;
+                uint64_t off = b->offset;
+                if (k->i8 && k->buf[j].param == 8)   // int8 kernel: its weights region
+                    off = i8Off_[l.name];
+                const uint64_t v = ((uint64_t)(k->buf[j].slot + 1) << 40) | off;
                 memcpy(a.data() + k->buf[j].param, &v, 8);
             }
         a.resize((a.size() + 15) / 16 * 16, 0);

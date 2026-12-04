@@ -31,6 +31,10 @@ def main():
         subprocess.run([a.dxc, "-T", "cs_6_6", "-E", "main", "-O3", "-HV", "2021", "-enable-16bit-types",
                         "-D", "E5M3=%d" % e5m3, "-D", "COT=%d" % cot, "-Fo", str(ROOT / "build" / "cso" / (cso + ".cso")),
                         str(ROOT / "src" / "shaders" / "conv3x3.hlsl")], check=True)
+    for cso, e5m3, cot in sorted(set(gen_dll_tables.OWN_I8.values())):   # int8 variants (conv3x3.hlsl -D I8)
+        subprocess.run([a.dxc, "-T", "cs_6_6", "-E", "main", "-O3", "-HV", "2021", "-enable-16bit-types", "-D", "I8",
+                        "-D", "E5M3=%d" % e5m3, "-D", "COT=%d" % cot, "-Fo", str(ROOT / "build" / "cso" / (cso + ".cso")),
+                        str(ROOT / "src" / "shaders" / "conv3x3.hlsl")], check=True)
     # own e1 (src/shaders/e1.hlsl): weights in the argument block (WCB), even / odd columns apart in the tile (SPLIT)
     subprocess.run([a.dxc, "-T", "cs_6_6", "-E", "main", "-O3", "-HV", "2021", "-enable-16bit-types", "-D", "WCB", "-D", "SPLIT",
                     "-Fo", str(ROOT / "build" / "cso" / (gen_dll_tables.OWN_E1[1] + ".cso")),
