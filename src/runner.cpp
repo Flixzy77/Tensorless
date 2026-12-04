@@ -397,7 +397,12 @@ uint64_t Runner::cb(const void* data, size_t n)
 {
     const uint32_t r = (uint32_t)(frame_ % RING);
     if (cbOff_ + n > (uint64_t)(r + 1) * CB_PER_FRAME)
-        cbOff_ = (uint64_t)r * CB_PER_FRAME;   // overflow guard (never expected)
+    {   // never expected (a frame uses ~40 KB of 256 KB): reuse the last block rather than this frame's earlier ones
+        if (!cbOverflow_)
+            log("constant ring overflow (frame needs more than %u bytes)", CB_PER_FRAME);
+        cbOverflow_ = true;
+        cbOff_ = (uint64_t)(r + 1) * CB_PER_FRAME - ((n + 255) / 256 * 256);
+    }
     memcpy(cbMap_ + cbOff_, data, n);
     const uint64_t va = cbRing_->GetGPUVirtualAddress() + cbOff_;
     cbOff_ += (n + 255) / 256 * 256;
@@ -440,6 +445,22 @@ bool Runner::evaluate(const Inputs& in, const UiState& ui, const Panel& panel)
     bcm::PlanOptions o;
     o.hdr = hdr_, o.displayResMv = true, o.depthInverted = depthInv_, o.autoExposure = hdr_, o.reactiveMask = false;
     const std::vector<bcm::Launch> L = bcm::plan(P, n_, o);
+    // own kernels only with the argument words they need, else the translated kernel of the layer
+    auto pick = [&](const bcm::Launch& l) -> const gen::Kernel* {
+        const gen::Kernel* k = find_kernel(l.name, ui.ownKernels);
+        if (k && ((k->own == 1 && l.args.size() < 112) || (k->own == 2 && l.args.size() < 104)))
+            k = find_kernel(l.name, false);
+        return k;
+    };
+    for (const bcm::Launch& l : L)   // every layer has a kernel: checked before anything is recorded
+    {
+        const gen::Kernel* k = pick(l);
+        if (!k || !psos_.count(k->cso))
+        {
+            error_ = std::string("no kernel for ") + l.name;
+            return false;
+        }
+    }
 
     const D3D12_RESOURCE_STATES colorSt = in.colorState, mvSt = in.mvState, outSt = in.outState;
     state_[color] = colorSt, state_[mvsrc] = mvSt, state_[out] = outSt;
@@ -489,7 +510,7 @@ bool Runner::evaluate(const Inputs& in, const UiState& ui, const Panel& panel)
     // 2. the network
     for (const bcm::Launch& l : L)
     {
-        const gen::Kernel* k = find_kernel(l.name, ui.ownKernels);
+        const gen::Kernel* k = pick(l);
         const Pso& ps = psos_[k->cso];
         uint32_t grid3[3] = {l.grid[0], l.grid[1], l.grid[2]};
         if (k->own == 1 && l.args.size() >= 112)
@@ -552,7 +573,7 @@ bool Runner::evaluate(const Inputs& in, const UiState& ui, const Panel& panel)
             {
                 const bcm::LaunchBinding* b = bind_at(arg);
                 const size_t o = b ? b->offset : 0;
-                if (o + n <= wcpu_.size())
+                if (b && b->kind == bcm::BindWeight && o + n <= wcpu_.size())
                     a.insert(a.end(), wcpu_.begin() + o, wcpu_.begin() + o + n);
                 else
                     a.insert(a.end(), n, 0);

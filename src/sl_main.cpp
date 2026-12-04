@@ -408,7 +408,8 @@ sl::Result hk_slEvaluateFeature(sl::Feature f, const sl::FrameToken& fr, const s
             "mvecScale (%.5f %.5f) states color 0x%x mv 0x%x out 0x%x", vp, in.renderW, in.renderH, outW, outH, mvw,
             mvh, in.mvDisplayRes, v.jx, v.jy, v.mvsx, v.mvsy, v.color.state, v.mv.state, v.out.state);
     }
-    if (!v.run->evaluate(in, g_ui, Panel{}))
+    const UiState ui = g_ui;   // one copy per frame: the menu (Present thread) may change g_ui meanwhile
+    if (!v.run->evaluate(in, ui, Panel{}))
     {
         LOGN("evaluate failed: %s", v.run->error().c_str());
         return sl::Result::eErrorComputeFailed;

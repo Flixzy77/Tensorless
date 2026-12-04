@@ -328,8 +328,13 @@ void menu_window()
     bool changed = false;
     const ImVec4 dim(0.62f, 0.66f, 0.76f, 1.0f), ok(0.45f, 0.85f, 0.55f, 1.0f), bad(1.0f, 0.45f, 0.40f, 1.0f);
     const bool active = g_st.idleFrames < 30;
-    if (!g_st.error.empty())
-        ImGui::TextColored(bad, "Sieć nie wystartowała: %s", g_st.error.c_str());
+    std::string err;
+    {
+        std::lock_guard<std::mutex> lk(g_mx);   // report_error() writes it from the render thread
+        err = g_st.error;
+    }
+    if (!err.empty())
+        ImGui::TextColored(bad, "Sieć nie wystartowała: %s", err.c_str());
     else if (active)
         ImGui::TextColored(ok, "Aktywny (%s)  %ux%u -> %ux%u  %.2f ms", g_slot.c_str(), g_st.rw, g_st.rh, g_st.ow,
                            g_st.oh, g_st.netMs);
