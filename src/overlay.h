@@ -13,4 +13,7 @@ void report(float gpuMs, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, con
 void report_error(const char* msg);
 // a line of diagnostics shown in the menu (e.g. the motion vector units in use)
 void report_info(const char* msg);
+// frame capture: the number of frames the menu asked for since the last call (0: none); the capture's status line
+int take_capture_request();
+void report_capture(const char* msg);
 }  // namespace gtx::overlay

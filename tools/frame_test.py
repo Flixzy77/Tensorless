@@ -408,6 +408,34 @@ def save_png(path, srgb):
                     "-i", "-", str(path)], input=raw.tobytes(), check=True)
 
 
+def setup_i8(P, blob, calib=None):
+    """int8 e2-e4: builds the -D I8 kernels, appends their weight regions (scales from build/gen/i8_calib.json or the
+    given calibration) to the blob and points OWN / I8OFF at them; returns the new blob"""
+    import json
+    import i8quant
+    from calib_i8 import LAYERS
+    if calib is None:
+        calib = json.loads((ROOT / "build" / "gen" / "i8_calib.json").read_text())
+    dxc = os.environ.get("DXC", "dxc")
+    for e5 in (0, 1):
+        cso = CSO / ("px_own_i8_%s_c32.cso" % ("e5" if e5 else "f16"))
+        subprocess.run([dxc, "-T", "cs_6_6", "-E", "main", "-O3", "-HV", "2021", "-enable-16bit-types", "-D", "I8",
+                        "-D", "E5M3=%d" % e5, "-D", "COT=32", "-Fo", str(cso), str(ROOT / "src" / "shaders" / "conv3x3.hlsl")],
+                       check=True)
+    blob = bytearray(blob)
+    for k, (entry, e5) in LAYERS.items():
+        s = netplan.spec(entry, 0, P)
+        w = [int.from_bytes(s["args"][o:o + 4], "little") for o in range(0, 112, 4)]
+        cin, cout = w[23], w[27]
+        woff = [x for x in s["bind"] if x["arg"] == 8][0]["woff"]
+        reg = i8quant.region(bytes(blob[woff:woff + cin * 9 * cout * 2]), cin, cout, i8quant.act_scales(calib[k]["p9999"]))
+        blob += bytes(-len(blob) % 256)
+        I8OFF[entry] = len(blob)
+        blob += reg
+        OWN[entry] = ("px_own_i8_%s_c32" % ("e5" if e5 else "f16"), 32)
+    return bytes(blob)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--gt", required=True, type=Path)
@@ -462,29 +490,7 @@ def main():
     gt_s = lin_to_srgb(gt)
     blob = netplan.weight_blob((ROOT / "build" / "weights.bin").read_bytes())
     if a.i8:   # int8 e2-e4: own kernels with -D I8, their weight regions appended to the blob
-        import json
-        import i8quant
-        from calib_i8 import LAYERS
-        calib = json.loads((ROOT / "build" / "gen" / "i8_calib.json").read_text())
-        dxc = os.environ.get("DXC", "dxc")
-        for e5 in (0, 1):
-            cso = CSO / ("px_own_i8_%s_c32.cso" % ("e5" if e5 else "f16"))
-            subprocess.run([dxc, "-T", "cs_6_6", "-E", "main", "-O3", "-HV", "2021", "-enable-16bit-types", "-D", "I8",
-                            "-D", "E5M3=%d" % e5, "-D", "COT=32", "-Fo", str(cso), str(ROOT / "src" / "shaders" / "conv3x3.hlsl")],
-                           check=True)
-        blob = bytearray(blob)
-        for k, (entry, e5) in LAYERS.items():
-            s = netplan.spec(entry, 0, P)
-            w = [int.from_bytes(s["args"][o:o + 4], "little") for o in range(0, 112, 4)]
-            cin, cout = w[23], w[27]
-            woff = [x for x in s["bind"] if x["arg"] == 8][0]["woff"]
-            reg = i8quant.region(bytes(blob[woff:woff + cin * 9 * cout * 2]), cin, cout,
-                                 i8quant.act_scales(calib[k]["p9999"]))
-            blob += bytes(-len(blob) % 256)
-            I8OFF[entry] = len(blob)
-            blob += reg
-            OWN[entry] = ("px_own_i8_%s_c32" % ("e5" if e5 else "f16"), 32)
-        blob = bytes(blob)
+        blob = setup_i8(P, blob)
     dev = D.Device(False)
     print(dev.name, flush=True)
     fr = Frame(dev, P, blob)

@@ -570,6 +570,7 @@ bool Runner::evaluate(const Inputs& in, const UiState& ui, const Panel& panel)
         error_ = "GPU more than 5 frames behind: frame skipped (ring slot still in use)";
         return false;
     }
+    capture_poll();
     const uint32_t r = (uint32_t)(frame_ % RING);
     if (frame_ >= RING && qmap_[r * 2 + 1] > qmap_[r * 2])
         lastMs_ = (float)((qmap_[r * 2 + 1] - qmap_[r * 2]) * 1000.0 / tsFreq_);
@@ -845,11 +846,51 @@ bool Runner::evaluate(const Inputs& in, const UiState& ui, const Panel& panel)
     cl->EndQuery(qheap_, D3D12_QUERY_TYPE_TIMESTAMP, r * 2 + 1);
     cl->ResolveQueryData(qheap_, D3D12_QUERY_TYPE_TIMESTAMP, r * 2, 2, qrb_, (UINT64)r * 16);
 
+    // frame capture: copies of this frame's inputs (and output) into readback buffers, written to disk a few frames later
+    if (capReq_ > 0 && capLeft_ == 0 && cap_.empty())
+    {
+        SYSTEMTIME t;
+        GetLocalTime(&t);
+        wchar_t name[64];
+        swprintf(name, 64, L"%04d%02d%02d_%02d%02d%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+        capDir_ = data_dir() + L"capture\\" + name + L"\\";
+        capLeft_ = std::clamp((int)capReq_, 1, 64), capIdx_ = 0;
+        capReq_ = 0;
+        log("capture: %d frames", capLeft_);
+    }
+    bool depthTouched = mvlo;
+    if (capLeft_ > 0)
+    {
+        CapFrame f;
+        f.frame = frame_, f.idx = capIdx_++;
+        char m[512];
+        snprintf(m, sizeof m,
+                 "render %u %u out %u %u jitter %.6f %.6f pjitter %.6f %.6f mvscale %.8f %.8f mvdisplay %d reset %d "
+                 "pre %.6f mvlo %d int8 %d own %d hdr %d depthinv %d n %u jsign %.0f mvsign %.0f",
+                 P.Wr, P.Hr, P.Wo, P.Ho, in.jitterX, in.jitterY, pjx_, pjy_, in.mvScaleX, in.mvScaleY,
+                 (int)in.mvDisplayRes, (int)in.reset, in.preExposure, (int)mvlo, (int)ui.int8, (int)ui.ownKernels,
+                 (int)hdr_, (int)depthInv_, n_, ui.jitterSign, ui.mvSign);
+        f.meta = m;
+        capture_copy(cl, f.r[0], color, P.Wr, P.Hr);
+        capture_copy(cl, f.r[1], mvsrc, in.mvDisplayRes ? P.Wo : P.Wr, in.mvDisplayRes ? P.Ho : P.Hr);
+        if (in.depth && in.depth != color && in.depth != mvsrc && in.depth != out)
+        {
+            if (!state_.count(in.depth))
+                state_[in.depth] = in.depthState;
+            depthTouched = true;
+            capture_copy(cl, f.r[2], in.depth, P.Wr, P.Hr);
+        }
+        if (capLeft_ <= 4)   // the output of the last frames (to see the artifacts as the game showed them)
+            capture_copy(cl, f.r[3], out, P.Wo, P.Ho);
+        cap_.push_back(f);
+        --capLeft_;
+    }
+
     to(cl, color, colorSt);
     to(cl, mvsrc, mvSt);
     to(cl, out, outSt);
     flush(cl);
-    if (mvlo)
+    if (depthTouched)
     {
         to(cl, in.depth, in.depthState);
         flush(cl);
@@ -988,6 +1029,80 @@ void Runner::probe(ID3D12GraphicsCommandList* cl, ID3D12Resource* mv, uint32_t w
     cl->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
     probePending_ = true;
     probeFrame_ = frame_;
+}
+
+void Runner::capture_copy(ID3D12GraphicsCommandList* cl, CapRes& c, ID3D12Resource* r, uint32_t w, uint32_t h)
+{
+    const D3D12_RESOURCE_DESC d = r->GetDesc();
+    UINT64 total = 0;
+    dev_->GetCopyableFootprints(&d, 0, 1, 0, &c.fp, &c.rows, &c.rowBytes, &total);
+    c.rb = buffer(total, D3D12_HEAP_TYPE_READBACK, false, D3D12_RESOURCE_STATE_COPY_DEST);
+    if (!c.rb)
+        return;
+    c.fmt = d.Format, c.useW = w, c.useH = h;
+    to(cl, r, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    flush(cl);
+    D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+    dst.pResource = c.rb, dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, dst.PlacedFootprint = c.fp;
+    src.pResource = r, src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, src.SubresourceIndex = 0;
+    cl->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+}
+
+// writes the captured frames whose copies the GPU has finished (frame marks): <i>_color.bin etc. (rows packed, the
+// whole texture) and meta.txt (one line per frame, then one per texture: format, size, row bytes, used region)
+void Runner::capture_poll()
+{
+    if (cap_.empty())
+        return;
+    static const char* names[] = {"color", "mv", "depth", "out"};
+    CreateDirectoryW((data_dir() + L"capture").c_str(), nullptr);
+    CreateDirectoryW(capDir_.c_str(), nullptr);
+    size_t done = 0;
+    for (CapFrame& f : cap_)
+    {
+        const bool finished = markMap_ ? (int32_t)(*(volatile uint32_t*)markMap_ - (uint32_t)(f.frame + 1)) >= 0
+                                       : frame_ >= f.frame + RING;
+        if (!finished)
+            break;
+        FILE* mf = _wfopen((capDir_ + L"meta.txt").c_str(), L"a");
+        if (mf)
+            fprintf(mf, "frame %d %s\n", f.idx, f.meta.c_str());
+        for (int i = 0; i < 4; ++i)
+        {
+            CapRes& c = f.r[i];
+            if (!c.rb)
+                continue;
+            uint8_t* p = nullptr;
+            if (SUCCEEDED(c.rb->Map(0, nullptr, (void**)&p)))
+            {
+                wchar_t fn[64];
+                swprintf(fn, 64, L"%02d_%hs.bin", f.idx, names[i]);
+                if (FILE* o = _wfopen((capDir_ + fn).c_str(), L"wb"))
+                {
+                    for (UINT y = 0; y < c.rows; ++y)
+                        fwrite(p + c.fp.Offset + (size_t)y * c.fp.Footprint.RowPitch, 1, (size_t)c.rowBytes, o);
+                    fclose(o);
+                }
+                c.rb->Unmap(0, nullptr);
+                if (mf)
+                    fprintf(mf, "  %s format %d copyformat %d size %u %u rowbytes %llu rows %u use %u %u\n", names[i],
+                            (int)c.fmt, (int)c.fp.Footprint.Format, c.fp.Footprint.Width, c.fp.Footprint.Height,
+                            (unsigned long long)c.rowBytes, c.rows, c.useW, c.useH);
+            }
+            c.rb->Release(), state_.erase(c.rb), c.rb = nullptr;
+        }
+        if (mf)
+            fclose(mf);
+        ++done;
+    }
+    cap_.erase(cap_.begin(), cap_.begin() + done);
+    if (done && cap_.empty() && capLeft_ == 0)
+    {
+        char a[MAX_PATH * 2] = {};
+        WideCharToMultiByte(CP_UTF8, 0, capDir_.c_str(), -1, a, sizeof a, nullptr, nullptr);
+        lastCapture = a;
+        log("capture written: %s", a);
+    }
 }
 
 void Runner::overlay(const Inputs& in, const UiState& ui, const Panel& panel)
