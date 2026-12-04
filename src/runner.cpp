@@ -14,7 +14,7 @@
 
 namespace gtx {
 namespace {
-const uint32_t RING = 4, DESC_PER_FRAME = 1024, CB_PER_FRAME = 256 * 1024, SKBUF_BYTES = 4u << 20;
+const uint32_t RING = 6, DESC_PER_FRAME = 1024, CB_PER_FRAME = 256 * 1024, SKBUF_BYTES = 4u << 20;
 
 inline D3D12_RESOURCE_STATES S(uint32_t v) { return (D3D12_RESOURCE_STATES)v; }
 inline uint32_t U(D3D12_RESOURCE_STATES v) { return (uint32_t)v; }
@@ -238,11 +238,16 @@ bool Runner::init(ID3D12Device* dev, bool hdr, bool depthInverted, uint32_t maxR
         q->Signal(fe, 1);
         HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         fe->SetEventOnCompletion(1, ev);
-        WaitForSingleObject(ev, 10000);
+        const DWORD waited = WaitForSingleObject(ev, 10000);
         CloseHandle(ev);
         uint64_t freq = 0;
         q->GetTimestampFrequency(&freq);
         tsFreq_ = freq ? (double)freq : 1.0;
+        if (waited != WAIT_OBJECT_0 || fe->GetCompletedValue() < 1)
+        {   // the upload never finished: keep the objects alive (the GPU may still use them) and give up
+            up = nullptr;
+            return fail("weight upload did not finish in 10 s");
+        }
         fe->Release(), cl->Release(), al->Release(), q->Release();
     }
     up->Release();
@@ -281,6 +286,11 @@ bool Runner::init(ID3D12Device* dev, bool hdr, bool depthInverted, uint32_t maxR
     if (!qrb_)
         return fail("query readback");
     qrb_->Map(0, nullptr, (void**)&qmap_);
+    // frame marks: the GPU writes the number of each finished frame here (WriteBufferImmediate), so a ring slot is
+    // only reused once the GPU is done with the frame that used it last
+    markRb_ = buffer(256, D3D12_HEAP_TYPE_READBACK, false, D3D12_RESOURCE_STATE_COPY_DEST);
+    if (markRb_ && SUCCEEDED(markRb_->Map(0, nullptr, (void**)&markMap_)))
+        markMap_[0] = 0;
     skbuf_ = buffer(SKBUF_BYTES, D3D12_HEAP_TYPE_DEFAULT, true, D3D12_RESOURCE_STATE_COMMON);
     if (!skbuf_)
         return fail("split-K scratch");
@@ -305,7 +315,7 @@ Runner::~Runner()
     for (auto& i : imgs_) rel(i.res);
     for (auto& p : psos_) rel(p.second.pso), rel(p.second.rs);
     rel(prep_.pso), rel(prep_.rs), rel(blit_.pso), rel(blit_.rs);
-    rel(wbuf_), rel(skbuf_), rel(heap_), rel(cbRing_), rel(qheap_), rel(qrb_), rel(probeRb_), rel(dev_);
+    rel(wbuf_), rel(skbuf_), rel(heap_), rel(cbRing_), rel(qheap_), rel(qrb_), rel(markRb_), rel(probeRb_), rel(dev_);
 }
 
 void Runner::to(ID3D12GraphicsCommandList*, ID3D12Resource* r, D3D12_RESOURCE_STATES st)
@@ -393,11 +403,52 @@ void Runner::uavBuf(ID3D12Resource* r, uint64_t size, uint32_t slot)
     dev_->CreateUnorderedAccessView(r, nullptr, &v, cpuDesc(slot));
 }
 
+// the slot of frame_ was last used by frame frame_ - RING: wait a little for the GPU to finish it, else skip this frame
+bool Runner::ring_free()
+{
+    if (!markMap_ || frame_ < RING)
+        return true;
+    const uint32_t need = (uint32_t)(frame_ - RING + 1);   // marks hold "frame index + 1"
+    for (int i = 0; i < 200; ++i)
+    {
+        if ((int32_t)(*(volatile uint32_t*)markMap_ - need) >= 0)
+            return true;
+        Sleep(0);
+        if (i > 20)
+            Sleep(1);
+    }
+    if (++skipped_ <= 5)
+        log("ring slot %u still in use by the GPU (frame %llu done up to %u): frame skipped", (unsigned)(frame_ % RING),
+            (unsigned long long)frame_, *(volatile uint32_t*)markMap_);
+    return false;
+}
+
+void Runner::mark(ID3D12GraphicsCommandList* cl)
+{
+    if (!markRb_ || markBroken_)
+        return;
+    ID3D12GraphicsCommandList2* cl2 = nullptr;
+    if (FAILED(cl->QueryInterface(IID_PPV_ARGS(&cl2))) || !cl2)
+    {
+        markBroken_ = true, markMap_ = nullptr;   // no WriteBufferImmediate: rings run without the check
+        log("frame marks unavailable (no ID3D12GraphicsCommandList2)");
+        return;
+    }
+    const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER p{markRb_->GetGPUVirtualAddress(), (UINT)(frame_ + 1)};
+    cl2->WriteBufferImmediate(1, &p, nullptr);
+    cl2->Release();
+}
+
 uint64_t Runner::cb(const void* data, size_t n)
 {
     const uint32_t r = (uint32_t)(frame_ % RING);
     if (cbOff_ + n > (uint64_t)(r + 1) * CB_PER_FRAME)
-        cbOff_ = (uint64_t)r * CB_PER_FRAME;   // overflow guard (never expected)
+    {   // never expected (a frame uses ~40 KB of 256 KB): reuse the last block rather than this frame's earlier ones
+        if (!cbOverflow_)
+            log("constant ring overflow (frame needs more than %u bytes)", CB_PER_FRAME);
+        cbOverflow_ = true;
+        cbOff_ = (uint64_t)(r + 1) * CB_PER_FRAME - ((n + 255) / 256 * 256);
+    }
     memcpy(cbMap_ + cbOff_, data, n);
     const uint64_t va = cbRing_->GetGPUVirtualAddress() + cbOff_;
     cbOff_ += (n + 255) / 256 * 256;
@@ -413,6 +464,11 @@ bool Runner::evaluate(const Inputs& in, const UiState& ui, const Panel& panel)
     if (!cl || !color || !mvsrc || !out)
     {
         error_ = "game passed no color / motion vectors / output";
+        return false;
+    }
+    if (!ring_free())
+    {
+        error_ = "GPU more than 5 frames behind: frame skipped (ring slot still in use)";
         return false;
     }
     const uint32_t r = (uint32_t)(frame_ % RING);
@@ -436,10 +492,51 @@ bool Runner::evaluate(const Inputs& in, const UiState& ui, const Panel& panel)
     P.pre = in.preExposure > 0 ? in.preExposure : 1.0;
     P.reset = in.reset ? 1 : 0;
     static const char* outk[] = {"", "fast", "mid", "n"};
-    _putenv_s("HELIXSR_OUTKERNEL", outk[std::clamp(ui.outKernel, 0, 3)]);
+    static int outkSet = -1;   // the planner reads it from the environment: set it only when it changes
+    if (outkSet != std::clamp(ui.outKernel, 0, 3))
+    {
+        outkSet = std::clamp(ui.outKernel, 0, 3);
+        _putenv_s("HELIXSR_OUTKERNEL", outk[outkSet]);
+    }
     bcm::PlanOptions o;
     o.hdr = hdr_, o.displayResMv = true, o.depthInverted = depthInv_, o.autoExposure = hdr_, o.reactiveMask = false;
     const std::vector<bcm::Launch> L = bcm::plan(P, n_, o);
+    // own kernels only with the argument words they need, else the translated kernel of the layer
+    auto pick = [&](const bcm::Launch& l) -> const gen::Kernel* {
+        const gen::Kernel* k = find_kernel(l.name, ui.ownKernels);
+        if (k && ((k->own == 1 && l.args.size() < 112) || (k->own == 2 && l.args.size() < 104)))
+            k = find_kernel(l.name, false);
+        return k;
+    };
+    for (const bcm::Launch& l : L)   // every layer has a kernel and its shadow buffers: checked before recording
+    {
+        const gen::Kernel* k = pick(l);
+        if (!k || !psos_.count(k->cso))
+        {
+            error_ = std::string("no kernel for ") + l.name;
+            return false;
+        }
+        for (int j = 0; j < k->nsrv; ++j)   // a buffer read and written by one launch needs a shadow copy
+        {
+            if (k->srv[j].kind != 0)
+                continue;
+            for (const bcm::LaunchBinding& rb : l.bindings)
+                if (rb.argOffset == k->srv[j].param && rb.kind == bcm::BindBuffer)
+                    for (int u = 0; u < k->nuav; ++u)
+                        if (k->uav[u].kind == 0)
+                            for (const bcm::LaunchBinding& wb : l.bindings)
+                                if (wb.argOffset == k->uav[u].param && wb.role == rb.role && !shadow_[rb.role])
+                                {
+                                    shadow_[rb.role] = buffer(bufSize_[rb.role], D3D12_HEAP_TYPE_DEFAULT, false,
+                                                              D3D12_RESOURCE_STATE_COMMON);
+                                    if (!shadow_[rb.role])
+                                    {
+                                        error_ = "out of memory for a shadow buffer";
+                                        return false;
+                                    }
+                                }
+        }
+    }
 
     const D3D12_RESOURCE_STATES colorSt = in.colorState, mvSt = in.mvState, outSt = in.outState;
     state_[color] = colorSt, state_[mvsrc] = mvSt, state_[out] = outSt;
@@ -478,9 +575,25 @@ bool Runner::evaluate(const Inputs& in, const UiState& ui, const Panel& panel)
         slot_ += 2;
     }
 
+    // the output kernel writes straight into the game's output texture when it can (same size, UAV, a float format a
+    // typed UAV can store): no copy pass afterwards
+    const D3D12_RESOURCE_DESC od = out->GetDesc();
+    const bool fmtOk = od.Format == DXGI_FORMAT_R16G16B16A16_FLOAT || od.Format == DXGI_FORMAT_R11G11B10_FLOAT ||
+                       od.Format == DXGI_FORMAT_R32G32B32A32_FLOAT || od.Format == DXGI_FORMAT_R10G10B10A2_UNORM ||
+                       od.Format == DXGI_FORMAT_R8G8B8A8_UNORM;
+    const bool direct = ui.directOut && fmtOk && (od.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
+                        od.Width == outW && od.Height == outH && od.DepthOrArraySize == 1 && od.MipLevels == 1;
+    if (direct != lastDirect_)
+    {
+        log("output: %s (game output %llux%u format %d)", direct ? "written directly by the network" : "copied",
+            (unsigned long long)od.Width, od.Height, (int)od.Format);
+        lastDirect_ = direct;
+    }
     auto image = [&](int role) -> std::pair<ID3D12Resource*, DXGI_FORMAT> {
         if (role == iGameColor)
             return {color, colorFmt};
+        if (role == iOutput && direct)
+            return {out, od.Format};
         if (role == iMvRead || role == iMvWrite)
             role = (role == iMvRead) != mvSwap_ ? iMvRead : iMvWrite;
         return {imgs_[role].res, imgs_[role].fmt};
@@ -489,7 +602,7 @@ bool Runner::evaluate(const Inputs& in, const UiState& ui, const Panel& panel)
     // 2. the network
     for (const bcm::Launch& l : L)
     {
-        const gen::Kernel* k = find_kernel(l.name, ui.ownKernels);
+        const gen::Kernel* k = pick(l);
         const Pso& ps = psos_[k->cso];
         uint32_t grid3[3] = {l.grid[0], l.grid[1], l.grid[2]};
         if (k->own == 1 && l.args.size() >= 112)
@@ -552,7 +665,7 @@ bool Runner::evaluate(const Inputs& in, const UiState& ui, const Panel& panel)
             {
                 const bcm::LaunchBinding* b = bind_at(arg);
                 const size_t o = b ? b->offset : 0;
-                if (o + n <= wcpu_.size())
+                if (b && b->kind == bcm::BindWeight && o + n <= wcpu_.size())
                     a.insert(a.end(), wcpu_.begin() + o, wcpu_.begin() + o + n);
                 else
                     a.insert(a.end(), n, 0);
@@ -612,8 +725,8 @@ bool Runner::evaluate(const Inputs& in, const UiState& ui, const Panel& panel)
         uavBarrier(cl);
     }
 
-    // 3. network output -> the game's output texture, plus the panel
-    blit(in, ui, panel, true);
+    // 3. network output -> the game's output texture (unless written there directly), plus the panel
+    blit(in, ui, panel, !direct);
     cl->EndQuery(qheap_, D3D12_QUERY_TYPE_TIMESTAMP, r * 2 + 1);
     cl->ResolveQueryData(qheap_, D3D12_QUERY_TYPE_TIMESTAMP, r * 2, 2, qrb_, (UINT64)r * 16);
 
@@ -624,6 +737,7 @@ bool Runner::evaluate(const Inputs& in, const UiState& ui, const Panel& panel)
     state_.erase(color), state_.erase(mvsrc), state_.erase(out);
     mvSwap_ = !mvSwap_;
     pjx_ = P.jx, pjy_ = P.jy, hasPrev_ = true;
+    mark(cl);
     ++n_, ++frame_;
     return true;
 }
@@ -759,7 +873,7 @@ void Runner::overlay(const Inputs& in, const UiState& ui, const Panel& panel)
 {
     auto* cl = in.cl;
     auto* out = in.out;
-    if (!cl || !out || panel.lines.empty())
+    if (!cl || !out || panel.lines.empty() || !ring_free())
         return;
     const uint32_t r = (uint32_t)(frame_ % RING);
     slot_ = r * DESC_PER_FRAME;
@@ -772,6 +886,7 @@ void Runner::overlay(const Inputs& in, const UiState& ui, const Panel& panel)
     to(cl, out, outSt);
     flush(cl);
     state_.erase(out);
+    mark(cl);
     ++frame_;
 }
 }  // namespace gtx

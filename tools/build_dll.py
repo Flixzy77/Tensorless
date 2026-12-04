@@ -61,7 +61,7 @@ def main():
         if p.stderr.strip():
             print(src.name, p.stderr[-2000:])
         return o
-    shared = [ROOT / "src" / f for f in ("runner.cpp", "common.cpp", "ui.cpp", "overlay.cpp")] + [MODEL / "model.cpp"]
+    shared = [ROOT / "src" / f for f in ("runner.cpp", "common.cpp", "ui.cpp", "overlay.cpp", "cl_state.cpp")] + [MODEL / "model.cpp"]
     imgui_src = [imgui / f for f in ("imgui.cpp", "imgui_draw.cpp", "imgui_tables.cpp", "imgui_widgets.cpp")]
     imgui_src.append(imgui / "backends" / "imgui_impl_dx12.cpp")
     proxies = ["dxgi.dll", "winhttp.dll", "version.dll", "winmm.dll"]

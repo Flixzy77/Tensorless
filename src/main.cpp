@@ -201,7 +201,8 @@ FFX_API_ENTRY ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxDispatch
             d->jitterOffset.y, d->motionVectorScale.x, d->motionVectorScale.y, d->preExposure);
     }
     const Inputs in = inputs(c, d);
-    if (c->run && g_ui.modelE && c->run->evaluate(in, g_ui, Panel{}))
+    const UiState ui = g_ui;   // one copy per frame (the menu may change g_ui meanwhile)
+    if (c->run && ui.modelE && c->run->evaluate(in, ui, Panel{}))
     {
         overlay::report(c->run->gpuMs(), c->run->lastRW, c->run->lastRH, c->run->outW, c->run->outH, "slot FSR",
                         c->run->hdr());

@@ -84,7 +84,15 @@ private:
     std::vector<uint64_t> bufSize_;
     std::map<int, ID3D12Resource*> shadow_;
     ID3D12Resource* wbuf_ = nullptr;
-    std::vector<uint8_t> wcpu_;   // CPU copy of the weight blob (own e1 takes its weights in the argument block)
+    std::vector<uint8_t> wcpu_;
+    bool cbOverflow_ = false;
+    int lastDirect_ = -1;   // last output path logged (direct write / copy)
+    ID3D12Resource* markRb_ = nullptr;   // frame marks written by the GPU (ring_free / mark)
+    uint32_t* markMap_ = nullptr;
+    bool markBroken_ = false;
+    uint32_t skipped_ = 0;
+    bool ring_free();
+    void mark(ID3D12GraphicsCommandList* cl);   // CPU copy of the weight blob (own e1 takes its weights in the argument block)
     uint64_t wsize_ = 0;
     ID3D12Resource* skbuf_ = nullptr;
     std::vector<Img> imgs_;
