@@ -46,6 +46,7 @@ KMAP = {   # kernel name: (kernel directory, config name, cso)
 for _k in ("luma_convert", "reduce_sum", "auto_exposure_copy", "copy_exposure", "clear_buffer"):
     KMAP["cuda_%s_kernel" % _k] = (_k, _k, "px_" + _k)
 OWN_E1 = set()   # --own: Tensorless' own e1 (src/shaders/e1.hlsl -D WCB): weights after the grid in the argument block
+I8OFF = {}   # --i8: entry -> offset of its int8 weights region in the weight buffer (appended to the blob)
 OWN = {}   # --own: Tensorless' own conv3x3 kernels (entry -> (cso, output channels per group)), from gen_dll_tables.OWN
 FMT = {"DXGI_FORMAT_R16G16B16A16_FLOAT": (10, 8), "DXGI_FORMAT_R16G16_FLOAT": (34, 4),
        "DXGI_FORMAT_R32_FLOAT": (41, 4), "DXGI_FORMAT_R16_FLOAT": (54, 2)}
@@ -200,7 +201,7 @@ class Frame:
             cso, cot = OWN[name]
             b = [{"kind": "buf", "slot": i, "param": p} for i, p in enumerate((0, 8, 56, 40, 24))]
             self.cfg[name] = {"buffers": {str(e["param"]): {"slot": e["slot"]} for e in b}, "srv": b[:3], "uav": b[3:],
-                              "param_bytes": 392, "split": False, "own": cot}
+                              "param_bytes": 392, "split": False, "own": cot, "i8off": I8OFF.get(name)}
             self.pso[name] = self.dev.pipeline((CSO / (cso + ".cso")).read_bytes())
         if name not in self.cfg:
             import json
@@ -222,7 +223,17 @@ class Frame:
         call(L, 53, self.qh, 2, 0, types=(VP, U32, U32), res=None)
         slot, cbo = 0, 0
         cbva = dev.va(self.cb)
+        dump_rb = {}
         for qi, s in enumerate(launches):
+            if s["name"] in getattr(self, "dump_before", {}):   # copy this launch's input buffer before it runs
+                role = self.dump_before[s["name"]]
+                n_ = (self.bsize[role] + 255) // 256 * 256
+                rb = dev.buffer(n_, 3, state=COPY_DST)
+                pend = []
+                self.to(self.bufs[role], COPY_SRC, pend)
+                self.flush(pend)
+                call(L, 15, rb, 0, self.bufs[role], 0, n_, types=(VP, U64, VP, U64, U64), res=None)
+                dump_rb[s["name"]] = (rb, n_)
             cfg, (rs, pso) = self.kernel(s["name"])
             bind = {b["arg"]: b for b in s["bind"]}
 
@@ -255,6 +266,8 @@ class Frame:
             for param, info in cfg["buffers"].items():
                 b = bind[int(param)]
                 off = b["woff"] if b["kind"] == "Weight" else b["offset"]
+                if int(param) == 8 and cfg.get("i8off") is not None:   # int8 kernel: its weights region
+                    off = cfg["i8off"]
                 struct.pack_into("<Q", args, int(param), ((info["slot"] + 1) << 40) | off)
             args += bytes(-len(args) % 16)
             grid = s["grid"]
@@ -337,6 +350,9 @@ class Frame:
              types=(VP, U32, U32, U32, VP, VP), res=None)
         dev.write(self.cb, bytes(cbs))
         dev.submit(60000)
+        self.dumped = {r: dev.read(rb, n_) for r, (rb, n_) in dump_rb.items()}
+        for rb, _ in dump_rb.values():
+            call(rb, 2, res=U32)
         fr = U64()
         call(dev.queue, 16, C.byref(fr), types=(VP,))
         ts = struct.unpack("<%dQ" % nq, dev.read(self.qrb, nq * 8))
@@ -405,6 +421,7 @@ def main():
     ap.add_argument("--mv-sign", type=float, default=1.0)
     ap.add_argument("--bench", type=int, default=0, help="then run one frame N times back to back and print timings")
     ap.add_argument("--enc", default="", help="encoder variants, e.g. e1=fam,e3=fam (default pk)")
+    ap.add_argument("--i8", action="store_true", help="int8 e2-e4 (conv3x3.hlsl -D I8, scales build/gen/i8_calib.json)")
     ap.add_argument("--own", action="store_true", help="own conv3x3 kernels for e2-e4 (src/shaders/conv3x3.hlsl)")
     a = ap.parse_args()
     if a.own:
@@ -437,6 +454,30 @@ def main():
     gt = world[:1080, :1920]
     gt_s = lin_to_srgb(gt)
     blob = netplan.weight_blob((ROOT / "build" / "weights.bin").read_bytes())
+    if a.i8:   # int8 e2-e4: own kernels with -D I8, their weight regions appended to the blob
+        import json
+        import i8quant
+        from calib_i8 import LAYERS
+        calib = json.loads((ROOT / "build" / "gen" / "i8_calib.json").read_text())
+        dxc = os.environ.get("DXC", "dxc")
+        for e5 in (0, 1):
+            cso = CSO / ("px_own_i8_%s_c32.cso" % ("e5" if e5 else "f16"))
+            subprocess.run([dxc, "-T", "cs_6_6", "-E", "main", "-O3", "-HV", "2021", "-enable-16bit-types", "-D", "I8",
+                            "-D", "E5M3=%d" % e5, "-D", "COT=32", "-Fo", str(cso), str(ROOT / "src" / "shaders" / "conv3x3.hlsl")],
+                           check=True)
+        blob = bytearray(blob)
+        for k, (entry, e5) in LAYERS.items():
+            s = netplan.spec(entry, 0, P)
+            w = [int.from_bytes(s["args"][o:o + 4], "little") for o in range(0, 112, 4)]
+            cin, cout = w[23], w[27]
+            woff = [x for x in s["bind"] if x["arg"] == 8][0]["woff"]
+            reg = i8quant.region(bytes(blob[woff:woff + cin * 9 * cout * 2]), cin, cout,
+                                 i8quant.act_scales(calib[k]["p9999"]))
+            blob += bytes(-len(blob) % 256)
+            I8OFF[entry] = len(blob)
+            blob += reg
+            OWN[entry] = ("px_own_i8_%s_c32" % ("e5" if e5 else "f16"), 32)
+        blob = bytes(blob)
     dev = D.Device(False)
     print(dev.name, flush=True)
     fr = Frame(dev, P, blob)
