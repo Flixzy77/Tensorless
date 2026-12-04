@@ -34,8 +34,15 @@ ByteAddressBuffer Bias : register(t2);
 RWByteAddressBuffer Full : register(u0);
 RWByteAddressBuffer Pool : register(u1);
 
+#ifdef I8   // int8 activations and weights, DP4A (weights region from tools/i8quant.py: q [Cin/8][9][Cout][8] int8,
+            // s [Cout] fp32, 1 / sx [Cin] fp32; arg 8 points at it)
+groupshared uint2 sIn[SH * SW];   // 8 input channels (int8, 0..127) per pixel
+groupshared uint2 sW[9 * COT];    // [tap][output channel][8 input channels] int8
+uint quant8(float v) { return (uint)clamp(round(v), 0.0f, 127.0f); }
+#else
 groupshared uint4 sIn[SH * SW];   // 8 input channels (fp16) per pixel
 groupshared uint4 sW[9 * COT];    // [tap][output channel][8 input channels]
+#endif
 
 half2 h2(uint u) { return half2(asfloat16((uint16_t)(u & 0xffffu)), asfloat16((uint16_t)(u >> 16))); }
 // two unsigned 8-bit floats (low 16 bits of u) -> two fp16 (packed)
@@ -60,6 +67,15 @@ void main(uint3 t3 : SV_GroupThreadID, uint3 gid : SV_GroupID)
 
     for (uint g = 0; g < Cin / 8; ++g)
     {
+#ifdef I8
+        float inv[8];   // 1 / scale of the 8 input channels of this group
+        {
+            const uint io = wOff + Cin * 9 * Cout + Cout * 4 + g * 32;
+            const uint4 i0 = Wt.Load4(io), i1 = Wt.Load4(io + 16);
+            inv[0] = asfloat(i0.x), inv[1] = asfloat(i0.y), inv[2] = asfloat(i0.z), inv[3] = asfloat(i0.w);
+            inv[4] = asfloat(i1.x), inv[5] = asfloat(i1.y), inv[6] = asfloat(i1.z), inv[7] = asfloat(i1.w);
+        }
+#endif
         GroupMemoryBarrierWithGroupSync();
         for (uint i = tid; i < SH * SW; i += NT)
         {
@@ -74,12 +90,48 @@ void main(uint3 t3 : SV_GroupThreadID, uint3 gid : SV_GroupID)
                 v = In.Load4(inOff + ((g * H + (uint)y) * W + (uint)x) * 16);
 #endif
             }
+#ifdef I8
+            {
+                const half2 a0 = h2(v.x), a1 = h2(v.y), a2 = h2(v.z), a3 = h2(v.w);
+                sIn[i] = uint2(quant8(a0.x * inv[0]) | (quant8(a0.y * inv[1]) << 8) | (quant8(a1.x * inv[2]) << 16) | (quant8(a1.y * inv[3]) << 24),
+                               quant8(a2.x * inv[4]) | (quant8(a2.y * inv[5]) << 8) | (quant8(a3.x * inv[6]) << 16) | (quant8(a3.y * inv[7]) << 24));
+            }
+#else
             sIn[i] = v;
+#endif
         }
         for (uint j = tid; j < 9 * COT; j += NT)
+        {
+#ifdef I8
+            sW[j] = Wt.Load2(wOff + ((g * 9 + j / COT) * Cout + co0 + j % COT) * 8);
+#else
             sW[j] = Wt.Load4(wOff + ((g * 9 + j / COT) * Cout + co0 + j % COT) * 16);
+#endif
+        }
         GroupMemoryBarrierWithGroupSync();
 
+#ifdef I8
+        int ip[4][8];
+        [unroll] for (uint p2 = 0; p2 < 4; ++p2)
+            [unroll] for (uint c2 = 0; c2 < 8; ++c2)
+                ip[p2][c2] = 0;
+        [unroll] for (uint ky = 0; ky < 3; ++ky)
+            [unroll] for (uint kx = 0; kx < 3; ++kx)
+            {
+                uint2 xq[4];
+                [unroll] for (uint p3 = 0; p3 < 4; ++p3)
+                    xq[p3] = sIn[(2 * qy + p3 / 2 + ky) * SW + 2 * qx + p3 % 2 + kx];
+                [unroll] for (uint c3 = 0; c3 < 8; ++c3)
+                {
+                    const uint2 wq = sW[(ky * 3 + kx) * COT + cgl * 8 + c3];
+                    [unroll] for (uint p4 = 0; p4 < 4; ++p4)
+                        ip[p4][c3] = dot4add_i8packed(xq[p4].y, wq.y, dot4add_i8packed(xq[p4].x, wq.x, ip[p4][c3]));
+                }
+            }
+        [unroll] for (uint p5 = 0; p5 < 4; ++p5)
+            [unroll] for (uint c5 = 0; c5 < 8; ++c5)
+                acc[p5][c5] += (float)ip[p5][c5];   // times the output channel's scale after the loop
+#else
         half2 part[4][8];
         [unroll] for (uint p2 = 0; p2 < 4; ++p2)
             [unroll] for (uint c2 = 0; c2 < 8; ++c2)
@@ -107,6 +159,7 @@ void main(uint3 t3 : SV_GroupThreadID, uint3 gid : SV_GroupID)
         [unroll] for (uint p5 = 0; p5 < 4; ++p5)
             [unroll] for (uint c5 = 0; c5 < 8; ++c5)
                 acc[p5][c5] += (float)part[p5][c5].x + (float)part[p5][c5].y;
+#endif
     }
 
     const uint QXg = gid.x * QX + qx, QYg = gid.y * QY + qy;
@@ -120,6 +173,11 @@ void main(uint3 t3 : SV_GroupThreadID, uint3 gid : SV_GroupID)
         const uint u = k == 0 ? bb.x : k == 1 ? bb.y : k == 2 ? bb.z : bb.w;
         b[2 * k] = f16tof32(u & 0xffffu), b[2 * k + 1] = f16tof32(u >> 16);
     }
+#ifdef I8
+    float sc[8];   // output channel scales
+    [unroll] for (uint k2 = 0; k2 < 8; ++k2)
+        sc[k2] = asfloat(Wt.Load(wOff + Cin * 9 * Cout + (cg * 8 + k2) * 4));
+#endif
     float m[8];
     [unroll] for (uint c6 = 0; c6 < 8; ++c6)
         m[c6] = 0.0f;
@@ -129,7 +187,11 @@ void main(uint3 t3 : SV_GroupThreadID, uint3 gid : SV_GroupID)
         float v[8];
         [unroll] for (uint c7 = 0; c7 < 8; ++c7)
         {
+#ifdef I8
+            v[c7] = max(acc[p6][c7] * sc[c7] + b[c7], 0.0f);
+#else
             v[c7] = max(acc[p6][c7] + b[c7], 0.0f);
+#endif
             m[c7] = max(m[c7], v[c7]);
         }
         Full.Store4(fullOff + (p6 * (Cout / 8) + cg) * plane + pix,

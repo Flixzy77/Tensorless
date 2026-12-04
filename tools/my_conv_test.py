@@ -61,6 +61,8 @@ def main():
         entry, e5m3 = E.ENC[name]
         s, slots, pbytes, mems, _, _ = T.setup(name, P, blob, np.random.default_rng(11))
         H, W, Cin, Hp, Wp, Cout = E.dims(s)
+        if "I8" in a.D and not e5m3:   # real inputs are >= 0 (after relu / max pool): the random test input too
+            mems[0] = np.abs(mems[0].view(np.float16)).view(mems[0].dtype) if mems[0].dtype != np.uint8 else                 np.frombuffer(np.abs(np.frombuffer(mems[0].tobytes(), np.float16)).tobytes(), np.uint8).copy()
         bind = {b["arg"]: b for b in s["bind"]}
         w = E.canon([t for t in tab if t[0] == bind[8]["woff"]][0], src)
         bt = [t for t in tab if t[0] == bind[56]["woff"]][0]
@@ -76,6 +78,10 @@ def main():
         for i, arg in enumerate(order):
             struct.pack_into("<Q", args, arg, (i + 1) << 40)
         srv = [mems[0].tobytes(), mems[8].tobytes(), mems[56].tobytes()]
+        if "I8" in a.D:   # int8 weights region; input scales from this input's own p99.99 per channel
+            import i8quant
+            sx = i8quant.act_scales(np.percentile(inp.reshape(Cin, -1), 99.99, axis=1))
+            srv[1] = i8quant.region(mems[8].tobytes(), Cin, Cout, sx)
         sizes = [len(mems[40]), len(mems[24])]
         variants = [("my c%d" % c, compile_variant(e5m3, c, tuple(a.D)),(math.ceil(W / TX), math.ceil(H / TY), Cout // c))
                     for c in (int(v) for v in a.cot.split(",")) if Cout % c == 0]
