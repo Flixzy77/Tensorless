@@ -410,6 +410,7 @@ void menu_window()
             changed |= ImGui::Checkbox("Własne kernele enkodera (szybsze)", &g_ui.ownKernels);
             changed |= ImGui::Checkbox("Wynik prosto do gry, bez kopii (szybsze)", &g_ui.directOut);
             changed |= ImGui::Checkbox("Warstwy int8 (szybsze, jak HelixSR)", &g_ui.int8);
+            changed |= ImGui::Checkbox("Wektory ruchu w rozdzielczości renderu (ścieżka NVIDII)", &g_ui.mvLowRes);
             ImGui::TextColored(dim, "Wyłącz, jeśli obraz się psuje: wraca stara wersja tych warstw.");
             ImGui::EndTabItem();
         }

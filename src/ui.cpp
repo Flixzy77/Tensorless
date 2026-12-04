@@ -35,6 +35,7 @@ void load_settings()
     g_ui.ownKernels = get(L"OwnKernels", 1) != 0;
     g_ui.directOut = get(L"DirectOutput", 1) != 0;
     g_ui.int8 = get(L"Int8", 1) != 0;
+    g_ui.mvLowRes = get(L"MotionLowRes", 1) != 0;
     if (get(L"OpenMenuAtStart", 0))   // tests
         g_ui.menu = true;
     g_ui.uiScale = std::clamp(get(L"UiScalePercent", 100), 75, 200) / 100.0f;
@@ -57,6 +58,7 @@ void save_settings()
     put(L"OwnKernels", g_ui.ownKernels);
     put(L"DirectOutput", g_ui.directOut);
     put(L"Int8", g_ui.int8);
+    put(L"MotionLowRes", g_ui.mvLowRes);
     put(L"UiScalePercent", (int)(g_ui.uiScale * 100 + 0.5f));
 }
 

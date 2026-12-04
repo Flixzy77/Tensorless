@@ -22,7 +22,7 @@ KERNELS = {   # e1-e3: family scheduler (tools/family_enc.py), faster on the GTX
     N + "conv_3x3_pool_128_064_008_fp16_fp16_kernel": ("e3_fam", "e3", "px_e3_fam"),
     N + "conv_3x3_pool_064_064_008_fp16_fp16_kernel": ("e4_pk", "e4", "px_e4_pk"),
 }
-for name in ("k4", "k7", "k9", "k10", "k11", "k5", "k5f", "k5n", "k8_hdr_mvdiff_mvhi", "k8_ldr_mvdiff_mvhi",
+for name in ("k4", "k7", "k9", "k10", "k11", "k5", "k5f", "k5n", "k8_hdr_mvdiff_mvhi", "k8_ldr_mvdiff_mvhi", "k8_hdr_mvdiff_mvlo", "k8_ldr_mvdiff_mvlo",
              "luma_convert", "reduce_sum", "auto_exposure_copy", "copy_exposure", "clear_buffer"):
     KERNELS[ENTRY[name]] = (name, name, "px_" + name)
 # Tensorless' own kernels (src/shaders/conv3x3.hlsl, compiled by build_dll.py): entry -> (cso, input e5m3, output channels
