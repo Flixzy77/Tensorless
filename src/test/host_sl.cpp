@@ -97,6 +97,8 @@ int main(int argc, char** argv)
     ID3D12Resource* upC = buf((UINT64)pitchC * hr, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
     ID3D12Resource* upM = buf((UINT64)pitchM * hr, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
     ID3D12Resource* rb = buf((UINT64)pitchO * ho, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    ID3D12Resource* upM2 = buf((UINT64)pitchM * hr, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);   // per-frame MVs
+    ID3D12Resource* upD = buf((UINT64)pitchM * hr, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);    // per-frame depth
 
     auto submit = [&]() {
         cl->Close();
@@ -181,6 +183,23 @@ int main(int argc, char** argv)
         barrier(color, READ, D3D12_RESOURCE_STATE_COPY_DEST);
         copyTex(color, upC, DXGI_FORMAT_R16G16B16A16_FLOAT, wr, hr, pitchC);
         barrier(color, D3D12_RESOURCE_STATE_COPY_DEST, READ);
+        // optional per-frame motion vectors (R16G16 render pixels) and depth (R32, inverted) of the sequence
+        const std::string nn = std::string(n < 10 ? "0" : "") + std::to_string(n);
+        for (int kind = 0; kind < 2; ++kind)
+        {
+            std::vector<char> d = rd(seq + (kind ? "/depth_" : "/mv_") + nn + ".bin");
+            if (d.size() != (size_t)wr * hr * 4)
+                continue;
+            ID3D12Resource* up = kind ? upD : upM2;
+            ID3D12Resource* t = kind ? depth : mv;
+            char* q2 = nullptr;
+            up->Map(0, nullptr, (void**)&q2);
+            for (unsigned y = 0; y < hr; ++y) memcpy(q2 + y * pitchM, d.data() + (size_t)y * wr * 4, wr * 4);
+            up->Unmap(0, nullptr);
+            barrier(t, READ, D3D12_RESOURCE_STATE_COPY_DEST);
+            copyTex(t, up, kind ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16G16_FLOAT, wr, hr, pitchM);
+            barrier(t, D3D12_RESOURCE_STATE_COPY_DEST, READ);
+        }
         token.v = n;
         setTags(token, vp, tags, 4, (sl::CommandBuffer*)cl);
         sl::Constants k{};
