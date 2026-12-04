@@ -297,11 +297,15 @@ bool Runner::init(ID3D12Device* dev, bool hdr, bool depthInverted, uint32_t maxR
 
     // every kernel the planner can pick must be in the table
     bcm::PlanOptions o;
-    o.hdr = hdr_, o.displayResMv = true, o.autoExposure = hdr_;
-    for (uint32_t n = 0; n < 2; ++n)
-        for (const bcm::Launch& l : bcm::plan(P, n, o))
-            if (!find_kernel(l.name))
-                return fail((std::string("no kernel for ") + l.name).c_str());
+    o.hdr = hdr_, o.autoExposure = hdr_;
+    for (int disp = 0; disp < 2; ++disp)   // display-size (mvhi) and render-size (mvlo) motion vectors
+        for (uint32_t n = 0; n < 2; ++n)
+        {
+            o.displayResMv = disp != 0;
+            for (const bcm::Launch& l : bcm::plan(P, n, o))
+                if (!find_kernel(l.name))
+                    return fail((std::string("no kernel for ") + l.name).c_str());
+        }
     log("init ok: %u buffers, %u images, %zu kernels, weights %llu bytes", nt.bufferCount, nt.imageCount,
         psos_.size(), (unsigned long long)wsize_);
     return true;
@@ -439,6 +443,19 @@ void Runner::mark(ID3D12GraphicsCommandList* cl)
     cl2->Release();
 }
 
+// a shader-readable view format for a depth buffer (typeless / depth formats have none of their own)
+DXGI_FORMAT depth_srv_format(DXGI_FORMAT f)
+{
+    switch (f)
+    {
+    case DXGI_FORMAT_D32_FLOAT: case DXGI_FORMAT_R32_TYPELESS: return DXGI_FORMAT_R32_FLOAT;
+    case DXGI_FORMAT_D24_UNORM_S8_UINT: case DXGI_FORMAT_R24G8_TYPELESS: return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: case DXGI_FORMAT_R32G8X24_TYPELESS: return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+    case DXGI_FORMAT_D16_UNORM: case DXGI_FORMAT_R16_TYPELESS: return DXGI_FORMAT_R16_UNORM;
+    default: return f;
+    }
+}
+
 uint64_t Runner::cb(const void* data, size_t n)
 {
     const uint32_t r = (uint32_t)(frame_ % RING);
@@ -499,7 +516,16 @@ bool Runner::evaluate(const Inputs& in, const UiState& ui, const Panel& panel)
         _putenv_s("HELIXSR_OUTKERNEL", outk[outkSet]);
     }
     bcm::PlanOptions o;
-    o.hdr = hdr_, o.displayResMv = true, o.depthInverted = depthInv_, o.autoExposure = hdr_, o.reactiveMask = false;
+    // render-size motion vectors go to NVIDIA's mvlo input kernel as they are (in render pixels); display-size ones, or
+    // MotionLowRes off, through the display-size path (mvhi)
+    // (the mvlo kernel also reads the depth: without a depth tag the display-size path stays)
+    const bool mvlo = !in.mvDisplayRes && ui.mvLowRes && in.depth && in.depth != in.color && in.depth != mvsrc && in.depth != out;
+    o.hdr = hdr_, o.displayResMv = !mvlo, o.depthInverted = depthInv_, o.autoExposure = hdr_, o.reactiveMask = false;
+    if ((int)mvlo != lastMvlo_)
+    {
+        log("motion vectors: %s", mvlo ? "render size, mvlo input kernel" : "display size, mvhi input kernel");
+        lastMvlo_ = mvlo;
+    }
     const std::vector<bcm::Launch> L = bcm::plan(P, n_, o);
     // own kernels only with the argument words they need, else the translated kernel of the layer
     auto pick = [&](const bcm::Launch& l) -> const gen::Kernel* {
@@ -540,6 +566,8 @@ bool Runner::evaluate(const Inputs& in, const UiState& ui, const Panel& panel)
 
     const D3D12_RESOURCE_STATES colorSt = in.colorState, mvSt = in.mvState, outSt = in.outState;
     state_[color] = colorSt, state_[mvsrc] = mvSt, state_[out] = outSt;
+    if (mvlo)
+        state_[in.depth] = in.depthState;
     const DXGI_FORMAT colorFmt = color->GetDesc().Format, mvFmt = mvsrc->GetDesc().Format;
 
     ID3D12DescriptorHeap* heaps[] = {heap_};
@@ -554,9 +582,9 @@ bool Runner::evaluate(const Inputs& in, const UiState& ui, const Panel& panel)
         const bool disp = in.mvDisplayRes;
         struct { float mvScale[2], srcToOut[2]; uint32_t outSize[2], srcSize[2]; float signs[2]; uint32_t pad[2]; } c{};
         c.mvScale[0] = in.mvScaleX, c.mvScale[1] = in.mvScaleY;
-        c.srcToOut[0] = disp ? 1.0f : (float)P.Wo / P.Wr;
-        c.srcToOut[1] = disp ? 1.0f : (float)P.Ho / P.Hr;
-        c.outSize[0] = P.Wo, c.outSize[1] = P.Ho;
+        c.srcToOut[0] = disp || mvlo ? 1.0f : (float)P.Wo / P.Wr;   // mvlo: stays in render pixels
+        c.srcToOut[1] = disp || mvlo ? 1.0f : (float)P.Ho / P.Hr;
+        c.outSize[0] = mvlo ? P.Wr : P.Wo, c.outSize[1] = mvlo ? P.Hr : P.Ho;
         c.srcSize[0] = disp ? P.Wo : P.Wr, c.srcSize[1] = disp ? P.Ho : P.Hr;
         c.signs[0] = c.signs[1] = ui.mvSign;
         ID3D12Resource* mv = imgs_[iGameMv].res;
@@ -570,7 +598,7 @@ bool Runner::evaluate(const Inputs& in, const UiState& ui, const Panel& panel)
         cl->SetComputeRootConstantBufferView(0, cb(&c, sizeof c));
         cl->SetComputeRootDescriptorTable(1, gpuDesc(slot_));
         cl->SetComputeRootDescriptorTable(2, gpuDesc(slot_ + 1));
-        cl->Dispatch((P.Wo + 7) / 8, (P.Ho + 7) / 8, 1);
+        cl->Dispatch((c.outSize[0] + 7) / 8, (c.outSize[1] + 7) / 8, 1);
         uavBarrier(cl);
         slot_ += 2;
     }
@@ -594,6 +622,8 @@ bool Runner::evaluate(const Inputs& in, const UiState& ui, const Panel& panel)
             return {color, colorFmt};
         if (role == iOutput && direct)
             return {out, od.Format};
+        if (role == iGameDepth && mvlo)
+            return {in.depth, depth_srv_format(in.depth->GetDesc().Format)};
         if (role == iMvRead || role == iMvWrite)
             role = (role == iMvRead) != mvSwap_ ? iMvRead : iMvWrite;
         return {imgs_[role].res, imgs_[role].fmt};
@@ -734,6 +764,12 @@ bool Runner::evaluate(const Inputs& in, const UiState& ui, const Panel& panel)
     to(cl, mvsrc, mvSt);
     to(cl, out, outSt);
     flush(cl);
+    if (mvlo)
+    {
+        to(cl, in.depth, in.depthState);
+        flush(cl);
+        state_.erase(in.depth);
+    }
     state_.erase(color), state_.erase(mvsrc), state_.erase(out);
     mvSwap_ = !mvSwap_;
     pjx_ = P.jx, pjy_ = P.jy, hasPrev_ = true;

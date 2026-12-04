@@ -12,7 +12,8 @@ struct Inputs
     ID3D12Resource* color = nullptr;
     ID3D12Resource* mv = nullptr;
     ID3D12Resource* out = nullptr;
-    D3D12_RESOURCE_STATES colorState{}, mvState{}, outState{};
+    ID3D12Resource* depth = nullptr;     // optional: the mvlo input kernel picks motion vectors by depth
+    D3D12_RESOURCE_STATES colorState{}, mvState{}, outState{}, depthState{};
     uint32_t renderW = 0, renderH = 0;   // used region of the color (and render-size motion vector) texture
     uint32_t outW = 0, outH = 0;         // region of the output to write
     float jitterX = 0, jitterY = 0;      // pixel-space jitter as the game passed it
@@ -86,7 +87,8 @@ private:
     ID3D12Resource* wbuf_ = nullptr;
     std::vector<uint8_t> wcpu_;
     bool cbOverflow_ = false;
-    int lastDirect_ = -1;   // last output path logged (direct write / copy)
+    int lastDirect_ = -1;
+    int lastMvlo_ = -1;     // last motion vector path logged   // last output path logged (direct write / copy)
     ID3D12Resource* markRb_ = nullptr;   // frame marks written by the GPU (ring_free / mark)
     uint32_t* markMap_ = nullptr;
     bool markBroken_ = false;

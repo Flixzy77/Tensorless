@@ -368,6 +368,7 @@ sl::Result hk_slEvaluateFeature(sl::Feature f, const sl::FrameToken& fr, const s
     in.cl = cl;
     in.color = v.color.res, in.colorState = (D3D12_RESOURCE_STATES)v.color.state;
     in.mv = v.mv.res, in.mvState = (D3D12_RESOURCE_STATES)v.mv.state;
+    in.depth = v.depth.res, in.depthState = (D3D12_RESOURCE_STATES)v.depth.state;
     in.out = v.out.res, in.outState = (D3D12_RESOURCE_STATES)v.out.state;
     in.renderW = width_of(v.color), in.renderH = height_of(v.color);
     in.outW = outW, in.outH = outH;
